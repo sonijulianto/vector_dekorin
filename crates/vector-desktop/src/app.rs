@@ -1,0 +1,3355 @@
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use egui::{Color32, Key, Sense, Stroke, Vec2};
+use egui_dock::{DockArea, DockState, Style as DockStyle};
+use uuid::Uuid;
+use vector_core::{
+    align_objects, apply_envelope_warp, apply_shaping, attach_text_to_path, break_contour_apart,
+    build_selected_only_document, cmyk_palette, collect_document_colors, create_blend,
+    crop_active_page, default_palette, detach_text_from_path, distribute_objects,
+    export_pdf_with_options, export_svg, extract_powerclip, group_objects, import_bitmap,
+    import_cdr, import_svg, mirror_objects, powerclip_inside, reorder_object,
+    replace_document_color, trace_bitmap_object, ungroup_object, AlignMode, ArrowheadStyle, Color,
+    ContourCorner, ContourDirection, ContourEffect, CornerStyle, DistributeMode, Document,
+    EllipseMode, EnvelopePreset, FillStyle, FontEngine, FountainKind, FountainTransparency,
+    History, LineCap, LineJoin, NodeKind, OrderOp, Page, ShapeKind, ShapingOp, StrokeStyle,
+    TraceMode,
+};
+use vector_render::{export_jpg_bytes, export_png_bytes};
+
+use crate::canvas_view::{CanvasState, EyedropperMode, SampleSize};
+use crate::dockers::{DockerContext, DockerTab, TransformDockerState};
+use crate::icons::toolbox_icon_button;
+use crate::print_dialog::PrintDialogState;
+use crate::theme::apply_corel_modern_dark;
+use crate::tools::ToolKind;
+use crate::welcome_screen::{WelcomeAction, WelcomeScreenState};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormat {
+    Png,
+    Jpg,
+    Svg,
+    Pdf,
+}
+
+struct ExportDialog {
+    open: bool,
+    format: ExportFormat,
+    dpi: f32,
+    transparent_png: bool,
+    pdf_cmyk: bool,
+    pdf_bleed_mm: f64,
+    pdf_crop_marks: bool,
+    selected_only: bool,
+}
+
+impl Default for ExportDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            format: ExportFormat::Png,
+            dpi: 300.0,
+            transparent_png: false,
+            pdf_cmyk: true,
+            pdf_bleed_mm: 0.0,
+            pdf_crop_marks: false,
+            selected_only: false,
+        }
+    }
+}
+
+struct OutlinePenDialog {
+    open: bool,
+    color: [u8; 3],
+    width_mm: f64,
+    dash_preset: usize,
+    cap: LineCap,
+    join: LineJoin,
+    behind_fill: bool,
+    scale_with_object: bool,
+    start_arrow: ArrowheadStyle,
+    end_arrow: ArrowheadStyle,
+}
+
+impl Default for OutlinePenDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            color: [0, 0, 0],
+            width_mm: 0.5,
+            dash_preset: 0,
+            cap: LineCap::Butt,
+            join: LineJoin::Miter,
+            behind_fill: false,
+            scale_with_object: false,
+            start_arrow: ArrowheadStyle::None,
+            end_arrow: ArrowheadStyle::None,
+        }
+    }
+}
+
+struct FindReplaceColorDialog {
+    open: bool,
+    from_color: [u8; 3],
+    to_color: [u8; 3],
+    replace_fills: bool,
+    replace_outlines: bool,
+}
+
+impl Default for FindReplaceColorDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            from_color: [0, 0, 0],
+            to_color: [237, 28, 36],
+            replace_fills: true,
+            replace_outlines: true,
+        }
+    }
+}
+
+struct SmartDupTracker {
+    dup_ids: Vec<Uuid>,
+    orig_center: kurbo::Point,
+    orig_angle_deg: f64,
+    delta_x: f64,
+    delta_y: f64,
+    delta_angle_deg: f64,
+}
+
+pub struct VectorDekorinApp {
+    doc: Document,
+    history: History,
+    selected_ids: Vec<Uuid>,
+    active_tool: ToolKind,
+    canvas: CanvasState,
+    dock_state: DockState<DockerTab>,
+    current_file: Option<PathBuf>,
+    status_message: String,
+    initialized_theme: bool,
+    font_engine: FontEngine,
+    use_cmyk_palette: bool,
+    export_dialog: ExportDialog,
+    print_dialog: PrintDialogState,
+    contour_dir: ContourDirection,
+    contour_steps: usize,
+    contour_offset_mm: f64,
+    clipboard: Vec<vector_core::VectorObject>,
+    /// Stores `(source, object_id, original_font_family)` while hovering fonts for live preview.
+    font_preview_backup: Option<(&'static str, Uuid, String)>,
+    font_search: String,
+    recent_files: Vec<PathBuf>,
+    autosave_enabled: bool,
+    last_autosave: Instant,
+    last_autosaved_doc: Option<Document>,
+    show_recovery_prompt: bool,
+    welcome_screen: WelcomeScreenState,
+    transform_state: TransformDockerState,
+    smart_dup: Option<SmartDupTracker>,
+    find_replace_color: FindReplaceColorDialog,
+    outline_pen: OutlinePenDialog,
+}
+
+fn app_data_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join("Library").join("Application Support").join("Vector Dekorin"));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|a| a.join("Vector Dekorin"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".config").join("vector-dekorin"));
+
+    let dir = base.unwrap_or_else(|| std::env::temp_dir().join("vector_dekorin"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn recent_files_path() -> PathBuf {
+    app_data_dir().join("recent.json")
+}
+
+fn autosave_path() -> PathBuf {
+    app_data_dir().join("autosave.vdek")
+}
+
+fn load_recent_files() -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(recent_files_path()) else {
+        return Vec::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<String>>(&text) else {
+        return Vec::new();
+    };
+    list.into_iter().map(PathBuf::from).collect()
+}
+
+fn save_recent_files(files: &[PathBuf]) {
+    let list: Vec<String> = files
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    if let Ok(json) = serde_json::to_string_pretty(&list) {
+        let _ = std::fs::write(recent_files_path(), json);
+    }
+}
+
+impl Default for VectorDekorinApp {
+    fn default() -> Self {
+        let doc = Document::default();
+        let mut canvas = CanvasState::default();
+        canvas.zoom_to_page(&doc);
+        Self {
+            doc,
+            history: History::default(),
+            selected_ids: Vec::new(),
+            active_tool: ToolKind::Pick,
+            canvas,
+            dock_state: DockState::new(vec![
+                DockerTab::ObjectManager,
+                DockerTab::Properties,
+                DockerTab::AlignDistribute,
+                DockerTab::Transformations,
+            ]),
+            current_file: None,
+            status_message: "Ready".to_string(),
+            initialized_theme: false,
+            font_engine: FontEngine::default(),
+            use_cmyk_palette: false,
+            export_dialog: ExportDialog::default(),
+            print_dialog: PrintDialogState::default(),
+            contour_dir: ContourDirection::Outside,
+            contour_steps: 2,
+            contour_offset_mm: 2.0,
+            clipboard: Vec::new(),
+            font_preview_backup: None,
+            font_search: String::new(),
+            recent_files: load_recent_files(),
+            autosave_enabled: true,
+            last_autosave: Instant::now(),
+            last_autosaved_doc: None,
+            show_recovery_prompt: false,
+            welcome_screen: WelcomeScreenState::default(),
+            transform_state: TransformDockerState::default(),
+            smart_dup: None,
+            find_replace_color: FindReplaceColorDialog::default(),
+            outline_pen: OutlinePenDialog::default(),
+        }
+    }
+}
+
+impl VectorDekorinApp {
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+        ctx.input(|i| {
+            let cmd = i.modifiers.command || i.modifiers.ctrl;
+            let shift = i.modifiers.shift;
+
+            if cmd && shift && i.key_pressed(Key::Z) {
+                if self.history.redo(&mut self.doc) {
+                    self.status_message = "Redo".to_string();
+                }
+            } else if cmd && i.key_pressed(Key::Z) {
+                if self.history.undo(&mut self.doc) {
+                    self.status_message = "Undo".to_string();
+                }
+            } else if cmd && i.key_pressed(Key::S) {
+                self.save_document(shift);
+            } else if cmd && i.key_pressed(Key::O) {
+                self.open_document();
+            } else if cmd && i.key_pressed(Key::N) {
+                self.new_document();
+            } else if cmd && i.key_pressed(Key::I) {
+                self.import_asset();
+            } else if cmd && i.key_pressed(Key::E) {
+                self.export_dialog.open = true;
+            } else if cmd && i.key_pressed(Key::P) {
+                self.print_dialog.open_dialog();
+            } else if cmd && i.key_pressed(Key::D) {
+                self.duplicate_selected();
+            } else if cmd && i.key_pressed(Key::C) {
+                self.copy_selected();
+            } else if cmd && i.key_pressed(Key::X) {
+                self.cut_selected();
+            } else if cmd && i.key_pressed(Key::V) {
+                self.paste_clipboard();
+            } else if cmd && i.key_pressed(Key::A) {
+                self.select_all();
+            } else if i.key_pressed(Key::ArrowLeft) {
+                self.nudge_selected(if shift { -10.0 } else { -1.0 }, 0.0);
+            } else if i.key_pressed(Key::ArrowRight) {
+                self.nudge_selected(if shift { 10.0 } else { 1.0 }, 0.0);
+            } else if i.key_pressed(Key::ArrowUp) {
+                self.nudge_selected(0.0, if shift { -10.0 } else { -1.0 });
+            } else if i.key_pressed(Key::ArrowDown) {
+                self.nudge_selected(0.0, if shift { 10.0 } else { 1.0 });
+            } else if cmd && i.key_pressed(Key::Q) {
+                self.convert_selected_to_curves();
+            } else if cmd && i.key_pressed(Key::G) {
+                self.group_selected();
+            } else if cmd && i.key_pressed(Key::U) {
+                self.ungroup_selected();
+            } else if cmd && i.key_pressed(Key::K) {
+                self.break_selected_contour_apart();
+            } else if cmd && i.key_pressed(Key::PageUp) {
+                self.reorder_selected(OrderOp::ForwardOne);
+            } else if cmd && i.key_pressed(Key::PageDown) {
+                self.reorder_selected(OrderOp::BackOne);
+            } else if shift && i.key_pressed(Key::PageUp) {
+                self.reorder_selected(OrderOp::ToFront);
+            } else if shift && i.key_pressed(Key::PageDown) {
+                self.reorder_selected(OrderOp::ToBack);
+            } else if i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace) {
+                self.delete_selected();
+            } else if i.key_pressed(Key::Space) {
+                self.active_tool = ToolKind::Pick;
+            } else if i.key_pressed(Key::F10) {
+                self.active_tool = ToolKind::Shape;
+            } else if i.key_pressed(Key::Z) && !cmd {
+                self.active_tool = ToolKind::Zoom;
+            } else if i.key_pressed(Key::F5) {
+                self.active_tool = ToolKind::Freehand;
+            } else if i.key_pressed(Key::F6) {
+                self.active_tool = ToolKind::Rectangle;
+            } else if i.key_pressed(Key::F7) {
+                self.active_tool = ToolKind::Ellipse;
+            } else if i.key_pressed(Key::F8) {
+                self.active_tool = ToolKind::Text;
+            } else if !cmd && i.key_pressed(Key::Y) {
+                self.active_tool = ToolKind::Polygon;
+            } else if !cmd && i.key_pressed(Key::G) {
+                self.active_tool = ToolKind::InteractiveFill;
+            } else if i.key_pressed(Key::F12) {
+                self.open_outline_pen_dialog();
+            } else if shift && i.key_pressed(Key::F9) {
+                self.canvas.viewport.wireframe = !self.canvas.viewport.wireframe;
+                self.status_message = if self.canvas.viewport.wireframe {
+                    "Wireframe View: ON".to_string()
+                } else {
+                    "Wireframe View: OFF".to_string()
+                };
+            } else if i.key_pressed(Key::F4) && shift {
+                self.canvas.zoom_to_page(&self.doc);
+            } else if i.key_pressed(Key::F4) {
+                self.canvas.zoom_to_all(&self.doc);
+            } else if !cmd && i.key_pressed(Key::P) {
+                self.run_align(AlignMode::CenterToPage, "Center to Page");
+            } else if !cmd && i.key_pressed(Key::L) {
+                self.run_align(AlignMode::Left, "Align Left");
+            } else if !cmd && i.key_pressed(Key::R) {
+                self.run_align(AlignMode::Right, "Align Right");
+            } else if !cmd && i.key_pressed(Key::T) {
+                self.run_align(AlignMode::Top, "Align Top");
+            } else if !cmd && i.key_pressed(Key::B) {
+                self.run_align(AlignMode::Bottom, "Align Bottom");
+            } else if !cmd && i.key_pressed(Key::C) {
+                self.run_align(AlignMode::CenterH, "Align Center H");
+            } else if !cmd && i.key_pressed(Key::E) {
+                self.run_align(AlignMode::CenterV, "Align Center V");
+            }
+        });
+    }
+
+    fn new_document(&mut self) {
+        self.welcome_screen.open = true;
+    }
+
+    fn new_document_with_size(&mut self, name: String, width_mm: f64, height_mm: f64) {
+        self.doc = Document::new_with_size(name.clone(), width_mm, height_mm);
+        self.history = History::default();
+        self.selected_ids.clear();
+        self.current_file = None;
+        self.last_autosaved_doc = Some(self.doc.clone());
+        self.canvas.zoom_to_page(&self.doc);
+        self.status_message = format!("New document: {} ({:.0} x {:.0} mm)", name, width_mm, height_mm);
+    }
+
+    fn record_recent_file(&mut self, path: &Path) {
+        self.recent_files.retain(|p| p != path);
+        self.recent_files.insert(0, path.to_path_buf());
+        self.recent_files.truncate(10);
+        save_recent_files(&self.recent_files);
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        match std::fs::read_to_string(&path) {
+            Ok(content) => match Document::from_vdek_json(&content) {
+                Ok(doc) => {
+                    self.doc = doc;
+                    self.history = History::default();
+                    self.selected_ids.clear();
+                    self.current_file = Some(path.clone());
+                    self.last_autosaved_doc = Some(self.doc.clone());
+                    self.record_recent_file(&path);
+                    self.canvas.zoom_to_page(&self.doc);
+                    self.status_message = format!("Opened {}", path.display());
+                }
+                Err(e) => {
+                    self.status_message = format!("Failed to parse file: {}", e);
+                }
+            },
+            Err(e) => {
+                self.status_message = format!("Failed to read file: {}", e);
+            }
+        }
+    }
+
+    fn open_document(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Vector Dekorin", &["vdek", "json"])
+            .pick_file()
+        {
+            self.open_path(path);
+        }
+    }
+
+    fn recover_autosave(&mut self) {
+        let p = autosave_path();
+        match std::fs::read_to_string(&p) {
+            Ok(content) => match Document::from_vdek_json(&content) {
+                Ok(doc) => {
+                    self.doc = doc;
+                    self.history = History::default();
+                    self.selected_ids.clear();
+                    self.current_file = None;
+                    self.last_autosaved_doc = Some(self.doc.clone());
+                    self.canvas.zoom_to_page(&self.doc);
+                    self.status_message = "Recovered autosaved document".to_string();
+                }
+                Err(e) => {
+                    self.status_message = format!("Autosave parse error: {}", e);
+                }
+            },
+            Err(e) => {
+                self.status_message = format!("Autosave read error: {}", e);
+            }
+        }
+    }
+
+    fn maybe_autosave(&mut self) {
+        if !self.autosave_enabled || self.last_autosave.elapsed().as_secs() < 60 {
+            return;
+        }
+        self.last_autosave = Instant::now();
+        if self.doc.all_objects_iter().next().is_none() {
+            return;
+        }
+        if self.last_autosaved_doc.as_ref() == Some(&self.doc) {
+            return;
+        }
+        if let Ok(json) = self.doc.to_vdek_json() {
+            if std::fs::write(autosave_path(), json).is_ok() {
+                self.last_autosaved_doc = Some(self.doc.clone());
+                self.status_message = "Autosaved backup".to_string();
+            }
+        }
+    }
+
+    fn draw_recovery_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_recovery_prompt {
+            return;
+        }
+        let mut recover = false;
+        let mut discard = false;
+        egui::Window::new("Autosave Recovery")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label("An autosaved backup from a previous session was found.");
+                ui.label(
+                    egui::RichText::new("Would you like to recover your unsaved work?")
+                        .weak()
+                        .small(),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Recover Backup").clicked() {
+                        recover = true;
+                    }
+                    if ui.button("Discard").clicked() {
+                        discard = true;
+                    }
+                });
+            });
+        if recover {
+            self.show_recovery_prompt = false;
+            self.recover_autosave();
+        } else if discard {
+            self.show_recovery_prompt = false;
+            let _ = std::fs::remove_file(autosave_path());
+        }
+    }
+
+    fn save_document(&mut self, save_as: bool) {
+        let target_path = if !save_as && self.current_file.is_some() {
+            self.current_file.clone()
+        } else {
+            rfd::FileDialog::new()
+                .add_filter("Vector Dekorin", &["vdek"])
+                .set_file_name(format!("{}.vdek", self.doc.name))
+                .save_file()
+        };
+
+        if let Some(path) = target_path {
+            match self.doc.to_vdek_json() {
+                Ok(json) => {
+                    if let Err(e) = std::fs::write(&path, json) {
+                        self.status_message = format!("Save error: {}", e);
+                    } else {
+                        self.current_file = Some(path.clone());
+                        self.last_autosaved_doc = Some(self.doc.clone());
+                        self.record_recent_file(&path);
+                        let _ = std::fs::remove_file(autosave_path());
+                        self.status_message = format!("Saved {}", path.display());
+                    }
+                }
+                Err(e) => {
+                    self.status_message = format!("Serialize error: {}", e);
+                }
+            }
+        }
+    }
+
+    fn import_asset(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter(
+                "CorelDRAW, Vector & Images",
+                &["cdr", "svg", "png", "jpg", "jpeg", "webp"],
+            )
+            .pick_file()
+        {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            let name = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Imported")
+                .to_string();
+            let cx = self.doc.active_page().width_mm / 2.0;
+            let cy = self.doc.active_page().height_mm / 2.0;
+
+            let res = if ext == "cdr" {
+                import_cdr(&path, &name, cx, cy)
+            } else {
+                match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        if ext == "svg" {
+                            import_svg(&bytes, &name, cx, cy)
+                        } else {
+                            import_bitmap(&bytes, &name, cx, cy)
+                        }
+                    }
+                    Err(e) => Err(format!("Read error: {}", e)),
+                }
+            };
+
+            match res {
+                Ok(obj) => {
+                    let id = obj.id;
+                    let prev = self.doc.clone();
+                    self.doc.active_layer_mut().objects.push(obj);
+                    self.history.push_snapshot("Import Asset", prev);
+                    self.selected_ids = vec![id];
+                    self.active_tool = ToolKind::Pick;
+                    self.status_message = format!("Imported {}", path.display());
+                }
+                Err(e) => {
+                    self.status_message = format!("Import failed: {}", e);
+                }
+            }
+        }
+    }
+
+    fn trace_selected_bitmap(&mut self, mode: TraceMode) {
+        if self.selected_ids.len() != 1 {
+            return;
+        }
+        let id = self.selected_ids[0];
+        let Some(obj) = self.doc.find_object(id).cloned() else {
+            return;
+        };
+        match trace_bitmap_object(&obj, mode) {
+            Ok(traced) => {
+                let tid = traced.id;
+                let prev = self.doc.clone();
+                for layer in &mut self.doc.active_page_mut().layers {
+                    layer.objects.retain(|o| o.id != id);
+                }
+                self.doc.active_layer_mut().objects.push(traced);
+                self.history.push_snapshot("PowerTRACE Bitmap", prev);
+                self.selected_ids = vec![tid];
+                self.status_message = "PowerTRACE completed".to_string();
+            }
+            Err(e) => {
+                self.status_message = format!("PowerTRACE error: {}", e);
+            }
+        }
+    }
+
+    fn draw_export_dialog(&mut self, ctx: &egui::Context) {
+        if !self.export_dialog.open {
+            return;
+        }
+        let mut open = true;
+        let mut do_export = false;
+        egui::Window::new("Export Document")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Format:");
+                    ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Png, "PNG");
+                    ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Jpg, "JPG");
+                    ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Svg, "SVG");
+                    ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Pdf, "PDF");
+                });
+                ui.separator();
+
+                match self.export_dialog.format {
+                    ExportFormat::Png | ExportFormat::Jpg => {
+                        ui.horizontal(|ui| {
+                            ui.label("Resolution:");
+                            ui.selectable_value(&mut self.export_dialog.dpi, 96.0, "96 DPI");
+                            ui.selectable_value(&mut self.export_dialog.dpi, 150.0, "150 DPI");
+                            ui.selectable_value(&mut self.export_dialog.dpi, 300.0, "300 DPI");
+                        });
+                        if self.export_dialog.format == ExportFormat::Png {
+                            ui.checkbox(
+                                &mut self.export_dialog.transparent_png,
+                                "Transparent Background",
+                            );
+                        }
+                    }
+                    ExportFormat::Pdf => {
+                        ui.checkbox(
+                            &mut self.export_dialog.pdf_cmyk,
+                            "Export Colors as DeviceCMYK (Print)",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Bleed:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.export_dialog.pdf_bleed_mm)
+                                    .speed(0.5)
+                                    .range(0.0..=25.0)
+                                    .suffix(" mm"),
+                            );
+                            if ui.small_button("0 mm").clicked() {
+                                self.export_dialog.pdf_bleed_mm = 0.0;
+                            }
+                            if ui.small_button("3 mm").clicked() {
+                                self.export_dialog.pdf_bleed_mm = 3.0;
+                            }
+                        });
+                        ui.checkbox(
+                            &mut self.export_dialog.pdf_crop_marks,
+                            "Include Crop / Trim Marks",
+                        );
+                    }
+                    ExportFormat::Svg => {
+                        ui.label("Exports vector paths, gradients, and opacity in mm.");
+                    }
+                }
+
+                ui.separator();
+                let has_sel = !self.selected_ids.is_empty();
+                if !has_sel {
+                    self.export_dialog.selected_only = false;
+                }
+                ui.add_enabled(
+                    has_sel,
+                    egui::Checkbox::new(
+                        &mut self.export_dialog.selected_only,
+                        format!("Selected Only ({} object(s))", self.selected_ids.len()),
+                    ),
+                );
+
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Export...").clicked() {
+                        do_export = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.export_dialog.open = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.export_dialog.open = false;
+        }
+        if do_export {
+            self.export_dialog.open = false;
+            self.perform_export();
+        }
+    }
+
+    fn perform_export(&mut self) {
+        let (ext, filter_name) = match self.export_dialog.format {
+            ExportFormat::Png => ("png", "PNG Image"),
+            ExportFormat::Jpg => ("jpg", "JPEG Image"),
+            ExportFormat::Svg => ("svg", "Scalable Vector Graphics"),
+            ExportFormat::Pdf => ("pdf", "PDF Document"),
+        };
+
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter(filter_name, &[ext])
+            .set_file_name(format!("{}.{}", self.doc.name, ext))
+            .save_file()
+        else {
+            return;
+        };
+
+        let selected_doc = if self.export_dialog.selected_only && !self.selected_ids.is_empty() {
+            build_selected_only_document(&self.doc, &self.selected_ids, &self.font_engine, 2.0)
+        } else {
+            None
+        };
+        let target_doc = selected_doc.as_ref().unwrap_or(&self.doc);
+
+        let result: Result<Vec<u8>, String> = match self.export_dialog.format {
+            ExportFormat::Png => export_png_bytes(
+                target_doc,
+                &self.font_engine,
+                self.export_dialog.dpi,
+                self.export_dialog.transparent_png,
+            ),
+            ExportFormat::Jpg => {
+                export_jpg_bytes(target_doc, &self.font_engine, self.export_dialog.dpi)
+            }
+            ExportFormat::Svg => Ok(export_svg(target_doc, &self.font_engine).into_bytes()),
+            ExportFormat::Pdf => Ok(export_pdf_with_options(
+                target_doc,
+                &self.font_engine,
+                self.export_dialog.pdf_cmyk,
+                self.export_dialog.pdf_bleed_mm,
+                self.export_dialog.pdf_crop_marks,
+            )),
+        };
+
+        match result {
+            Ok(bytes) => match std::fs::write(&path, bytes) {
+                Ok(_) => self.status_message = format!("Exported {}", path.display()),
+                Err(e) => self.status_message = format!("Export write error: {}", e),
+            },
+            Err(e) => {
+                self.status_message = format!("Export error: {}", e);
+            }
+        }
+    }
+
+    fn delete_selected(&mut self) {
+        // 1. Delete selected guideline if any
+        if let Some(gid) = self.canvas.selected_guideline_id.take() {
+            let prev = self.doc.clone();
+            self.doc
+                .active_page_mut()
+                .guidelines
+                .retain(|g| g.id != gid);
+            self.history.push_snapshot("Delete Guideline", prev);
+            self.status_message = "Deleted guideline".to_string();
+            return;
+        }
+
+        // 2. Delete selected node when in Shape Tool (F10)
+        if self.active_tool == ToolKind::Shape && self.selected_ids.len() == 1 {
+            if let Some((si, ni)) = self.canvas.selected_node {
+                let id = self.selected_ids[0];
+                self.delete_selected_node(id, si, ni);
+                return;
+            }
+        }
+
+        // 3. Delete selected middle gradient stop when in Interactive Fill (G)
+        if self.active_tool == ToolKind::InteractiveFill && self.selected_ids.len() == 1 {
+            if let Some(stop_idx) = self.canvas.selected_gradient_stop {
+                let id = self.selected_ids[0];
+                if self.delete_gradient_stop(id, stop_idx) {
+                    return;
+                }
+            }
+        }
+
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let prev = self.doc.clone();
+        let mut removed = false;
+        for layer in &mut self.doc.active_page_mut().layers {
+            let before = layer.objects.len();
+            layer.objects.retain(|o| !self.selected_ids.contains(&o.id));
+            if layer.objects.len() != before {
+                removed = true;
+            }
+        }
+        if removed {
+            self.history.push_snapshot("Delete Selected", prev);
+            self.selected_ids.clear();
+            self.status_message = "Deleted selected object(s)".to_string();
+        }
+    }
+
+    fn copy_selected(&mut self) {
+        let items: Vec<_> = self
+            .selected_ids
+            .iter()
+            .filter_map(|&id| self.doc.find_object(id).cloned())
+            .collect();
+        if !items.is_empty() {
+            let count = items.len();
+            self.clipboard = items;
+            self.status_message = format!("Copied {} object(s)", count);
+        }
+    }
+
+    fn cut_selected(&mut self) {
+        self.copy_selected();
+        if !self.clipboard.is_empty() {
+            self.delete_selected();
+            self.status_message = "Cut selected object(s)".to_string();
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        let prev = self.doc.clone();
+        let mut new_ids = Vec::with_capacity(self.clipboard.len());
+        for orig in &self.clipboard {
+            let mut pasted = orig.clone();
+            pasted.id = Uuid::new_v4();
+            new_ids.push(pasted.id);
+            self.doc.active_layer_mut().objects.push(pasted);
+        }
+        self.history.push_snapshot("Paste", prev);
+        self.selected_ids = new_ids;
+        self.status_message = format!("Pasted {} object(s)", self.selected_ids.len());
+    }
+
+    fn select_all(&mut self) {
+        self.selected_ids = self
+            .doc
+            .all_objects_iter()
+            .filter(|o| !o.locked)
+            .map(|o| o.id)
+            .collect();
+        self.status_message = format!("Selected {} object(s)", self.selected_ids.len());
+    }
+
+    fn nudge_selected(&mut self, dx: f64, dy: f64) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let prev = self.doc.clone();
+        for &id in &self.selected_ids {
+            if let Some(obj) = self.doc.find_object_mut(id) {
+                obj.translate(dx, dy);
+            }
+        }
+        self.history.push_snapshot("Nudge", prev);
+    }
+
+    fn mirror_selected(&mut self, horizontal: bool) {
+        let prev = self.doc.clone();
+        if mirror_objects(&mut self.doc, &self.selected_ids, &self.font_engine, horizontal) {
+            let label = if horizontal {
+                "Mirror Horizontally"
+            } else {
+                "Mirror Vertically"
+            };
+            self.history.push_snapshot(label, prev);
+            self.status_message = label.to_string();
+        }
+    }
+
+    fn run_distribute(&mut self, mode: DistributeMode, label: &str) {
+        let prev = self.doc.clone();
+        if distribute_objects(&mut self.doc, &self.selected_ids, &self.font_engine, mode) {
+            self.history.push_snapshot(label, prev);
+            self.status_message = label.to_string();
+        }
+    }
+
+    fn blend_selected(&mut self, steps: usize) {
+        if self.selected_ids.len() != 2 {
+            return;
+        }
+        let Some(a) = self.doc.find_object(self.selected_ids[0]).cloned() else {
+            return;
+        };
+        let Some(b) = self.doc.find_object(self.selected_ids[1]).cloned() else {
+            return;
+        };
+        if let Some(blend) = create_blend(&a, &b, &self.font_engine, steps) {
+            let bid = blend.id;
+            let prev = self.doc.clone();
+            self.doc.active_layer_mut().objects.push(blend);
+            self.history.push_snapshot("Blend Objects", prev);
+            self.selected_ids = vec![bid];
+            self.status_message = format!("Created Blend ({} steps)", steps);
+        }
+    }
+
+    fn warp_selected(&mut self, preset: EnvelopePreset, label: &str) {
+        if self.selected_ids.len() != 1 {
+            return;
+        }
+        let id = self.selected_ids[0];
+        let Some(obj) = self.doc.find_object(id).cloned() else {
+            return;
+        };
+        let strength = self.transform_state.warp_strength_pct / 100.0;
+        if let Some(warped) = apply_envelope_warp(&obj, &self.font_engine, preset, strength) {
+            let wid = warped.id;
+            let prev = self.doc.clone();
+            for layer in &mut self.doc.active_page_mut().layers {
+                if let Some(pos) = layer.objects.iter().position(|o| o.id == id) {
+                    layer.objects[pos] = warped;
+                    break;
+                }
+            }
+            self.history.push_snapshot(label, prev);
+            self.selected_ids = vec![wid];
+            self.status_message = label.to_string();
+        }
+    }
+
+    fn toggle_lock_selected(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let prev = self.doc.clone();
+        for &id in &self.selected_ids {
+            if let Some(obj) = self.doc.find_object_mut(id) {
+                obj.locked = !obj.locked;
+            }
+        }
+        self.history.push_snapshot("Toggle Lock", prev);
+        self.selected_ids.clear();
+    }
+
+    fn draw_context_menu(&mut self, ctx: &egui::Context) {
+        let Some(pos) = self.canvas.context_menu_pos else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.canvas.context_menu_pos = None;
+            return;
+        }
+
+        let has_sel = !self.selected_ids.is_empty();
+        let multi = self.selected_ids.len() >= 2;
+        let single_is_group = self.selected_ids.len() == 1
+            && self
+                .doc
+                .find_object(self.selected_ids[0])
+                .map(|o| matches!(o.shape, ShapeKind::Group(_)))
+                .unwrap_or(false);
+        let single_has_pc = self.selected_ids.len() == 1
+            && self
+                .doc
+                .find_object(self.selected_ids[0])
+                .map(|o| !o.powerclip_contents.is_empty())
+                .unwrap_or(false);
+
+        let mut close = false;
+        egui::Area::new(egui::Id::new("canvas_context_menu"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgb(38, 40, 46))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(76, 80, 90)))
+                    .show(ui, |ui| {
+                        ui.set_min_width(185.0);
+                        if has_sel {
+                            if ui.button("Convert to Curves (Ctrl+Q)").clicked() {
+                                self.convert_selected_to_curves();
+                                close = true;
+                            }
+                            if multi && ui.button("Group (Ctrl+G)").clicked() {
+                                self.group_selected();
+                                close = true;
+                            }
+                            if single_is_group && ui.button("Ungroup (Ctrl+U)").clicked() {
+                                self.ungroup_selected();
+                                close = true;
+                            }
+                            ui.separator();
+                            if ui.button("Order: To Front").clicked() {
+                                self.reorder_selected(OrderOp::ToFront);
+                                close = true;
+                            }
+                            if ui.button("Order: To Back").clicked() {
+                                self.reorder_selected(OrderOp::ToBack);
+                                close = true;
+                            }
+                            if ui.button("Order: Forward One").clicked() {
+                                self.reorder_selected(OrderOp::ForwardOne);
+                                close = true;
+                            }
+                            if ui.button("Order: Back One").clicked() {
+                                self.reorder_selected(OrderOp::BackOne);
+                                close = true;
+                            }
+                            ui.separator();
+                            if ui.button("Mirror Horizontally (Flip H)").clicked() {
+                                self.mirror_selected(true);
+                                close = true;
+                            }
+                            if ui.button("Mirror Vertically (Flip V)").clicked() {
+                                self.mirror_selected(false);
+                                close = true;
+                            }
+                            if multi && ui.button("PowerClip Inside").clicked() {
+                                self.powerclip_selected();
+                                close = true;
+                            }
+                            if single_has_pc && ui.button("Extract PowerClip").clicked() {
+                                self.extract_selected_powerclip();
+                                close = true;
+                            }
+                            ui.separator();
+                            if ui.button("Lock / Unlock Object").clicked() {
+                                self.toggle_lock_selected();
+                                close = true;
+                            }
+                            if ui.button("Cut (Ctrl+X)").clicked() {
+                                self.cut_selected();
+                                close = true;
+                            }
+                            if ui.button("Copy (Ctrl+C)").clicked() {
+                                self.copy_selected();
+                                close = true;
+                            }
+                            if ui.button("Duplicate (Ctrl+D)").clicked() {
+                                self.duplicate_selected();
+                                close = true;
+                            }
+                            if ui.button("Delete (Del)").clicked() {
+                                self.delete_selected();
+                                close = true;
+                            }
+                        } else {
+                            if !self.clipboard.is_empty() && ui.button("Paste (Ctrl+V)").clicked() {
+                                self.paste_clipboard();
+                                close = true;
+                            }
+                            if ui.button("Select All (Ctrl+A)").clicked() {
+                                self.select_all();
+                                close = true;
+                            }
+                            if ui.button("Zoom to Page (Shift+F4)").clicked() {
+                                self.canvas.zoom_to_page(&self.doc);
+                                close = true;
+                            }
+                            if ui.button("Zoom to All (F4)").clicked() {
+                                self.canvas.zoom_to_all(&self.doc);
+                                close = true;
+                            }
+                        }
+                    });
+            });
+
+        if close {
+            self.canvas.context_menu_pos = None;
+        }
+    }
+
+    fn selection_center_and_angle(&self, ids: &[Uuid]) -> Option<(kurbo::Point, f64)> {
+        let mut union: Option<kurbo::Rect> = None;
+        let mut first_angle = 0.0;
+        let mut got_first = false;
+        for &id in ids {
+            if let Some(obj) = self.doc.find_object(id) {
+                if !got_first {
+                    first_angle = obj.rotation_degrees();
+                    got_first = true;
+                }
+                let b = self.font_engine.object_world_bounds(obj);
+                union = Some(match union {
+                    Some(u) => u.union(b),
+                    None => b,
+                });
+            }
+        }
+        let u = union?;
+        Some((
+            kurbo::Point::new((u.x0 + u.x1) * 0.5, (u.y0 + u.y1) * 0.5),
+            first_angle,
+        ))
+    }
+
+    fn duplicate_selected(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let clones: Vec<_> = self
+            .selected_ids
+            .iter()
+            .filter_map(|&id| self.doc.find_object(id).cloned())
+            .collect();
+        if clones.is_empty() {
+            return;
+        }
+        let Some((cur_center, cur_angle)) = self.selection_center_and_angle(&self.selected_ids)
+        else {
+            return;
+        };
+
+        // CorelDRAW Smart Duplicate: if user moved/rotated the last duplicate, repeat that exact delta!
+        let (dx, dy, d_angle) = if let Some(ref tracker) = self.smart_dup {
+            if tracker.dup_ids == self.selected_ids {
+                let moved_dx = cur_center.x - tracker.orig_center.x;
+                let moved_dy = cur_center.y - tracker.orig_center.y;
+                let moved_rot = cur_angle - tracker.orig_angle_deg;
+                if moved_dx.hypot(moved_dy) > 0.05 || moved_rot.abs() > 0.05 {
+                    (moved_dx, moved_dy, moved_rot)
+                } else {
+                    (tracker.delta_x, tracker.delta_y, tracker.delta_angle_deg)
+                }
+            } else {
+                (8.0, 8.0, 0.0)
+            }
+        } else {
+            (8.0, 8.0, 0.0)
+        };
+
+        let prev = self.doc.clone();
+        let mut new_ids = Vec::with_capacity(clones.len());
+        let rot_rad = d_angle.to_radians();
+        let pivot_after = kurbo::Point::new(cur_center.x + dx, cur_center.y + dy);
+        let rot_xf = if d_angle.abs() > 1e-4 {
+            kurbo::Affine::translate((pivot_after.x, pivot_after.y))
+                * kurbo::Affine::rotate(rot_rad)
+                * kurbo::Affine::translate((-pivot_after.x, -pivot_after.y))
+        } else {
+            kurbo::Affine::IDENTITY
+        };
+
+        for mut clone in clones {
+            clone.id = Uuid::new_v4();
+            clone.name = format!("{} Copy", clone.name);
+            clone.translate(dx, dy);
+            if d_angle.abs() > 1e-4 {
+                let next = rot_xf * clone.affine();
+                clone.set_affine(next);
+            }
+            new_ids.push(clone.id);
+            self.doc.active_layer_mut().objects.push(clone);
+        }
+        self.history.push_snapshot("Duplicate", prev);
+        self.selected_ids = new_ids.clone();
+
+        if let Some((new_center, new_angle)) = self.selection_center_and_angle(&new_ids) {
+            self.smart_dup = Some(SmartDupTracker {
+                dup_ids: new_ids,
+                orig_center: new_center,
+                orig_angle_deg: new_angle,
+                delta_x: dx,
+                delta_y: dy,
+                delta_angle_deg: d_angle,
+            });
+        }
+        self.status_message = format!("Smart Duplicate (dx:{:.1} dy:{:.1} rot:{:.1}°)", dx, dy, d_angle);
+    }
+
+    fn convert_selected_to_curves(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let prev = self.doc.clone();
+        let mut converted = false;
+        for &id in &self.selected_ids {
+            if let Some(obj) = self.doc.find_object_mut(id) {
+                if self.font_engine.convert_text_to_curves(obj) || obj.convert_to_curves() {
+                    converted = true;
+                }
+            }
+        }
+        if converted {
+            self.history.push_snapshot("Convert to Curves", prev);
+            self.status_message = "Converted to Curves".to_string();
+        }
+    }
+
+    fn group_selected(&mut self) {
+        let prev = self.doc.clone();
+        if let Some(gid) = group_objects(&mut self.doc, &self.selected_ids) {
+            self.history.push_snapshot("Group", prev);
+            self.selected_ids = vec![gid];
+            self.status_message = "Grouped objects".to_string();
+        }
+    }
+
+    fn ungroup_selected(&mut self) {
+        if self.selected_ids.len() != 1 {
+            return;
+        }
+        let id = self.selected_ids[0];
+        let prev = self.doc.clone();
+        let new_ids = ungroup_object(&mut self.doc, id);
+        if !new_ids.is_empty() {
+            self.history.push_snapshot("Ungroup", prev);
+            self.selected_ids = new_ids;
+            self.status_message = "Ungrouped".to_string();
+        }
+    }
+
+    fn break_selected_contour_apart(&mut self) {
+        if self.selected_ids.len() != 1 {
+            return;
+        }
+        let id = self.selected_ids[0];
+        let prev = self.doc.clone();
+        // If selected object is Text on Path, detach it first
+        if let Some(obj) = self.doc.find_object_mut(id) {
+            if detach_text_from_path(obj) {
+                self.history.push_snapshot("Detach Text from Path", prev);
+                self.status_message = "Detached Text from Path".to_string();
+                return;
+            }
+        }
+        let broken = break_contour_apart(&mut self.doc, id, &self.font_engine);
+        if !broken.is_empty() {
+            self.history.push_snapshot("Break Contour Apart", prev);
+            self.selected_ids = broken;
+            self.status_message = "Broke Contour Apart".to_string();
+        }
+    }
+
+    fn powerclip_selected(&mut self) {
+        if self.selected_ids.len() < 2 {
+            return;
+        }
+        let container_id = *self.selected_ids.last().unwrap();
+        let content_ids = self.selected_ids[..self.selected_ids.len() - 1].to_vec();
+        let prev = self.doc.clone();
+        if powerclip_inside(&mut self.doc, &content_ids, container_id) {
+            self.history.push_snapshot("PowerClip Inside", prev);
+            self.selected_ids = vec![container_id];
+            self.status_message = "Placed inside PowerClip frame".to_string();
+        }
+    }
+
+    fn extract_selected_powerclip(&mut self) {
+        if self.selected_ids.len() != 1 {
+            return;
+        }
+        let id = self.selected_ids[0];
+        let prev = self.doc.clone();
+        let extracted = extract_powerclip(&mut self.doc, id);
+        if !extracted.is_empty() {
+            self.history.push_snapshot("Extract PowerClip", prev);
+            self.selected_ids = extracted;
+            self.status_message = "Extracted PowerClip contents".to_string();
+        }
+    }
+
+    fn can_fit_text_to_path(&self) -> bool {
+        if self.selected_ids.len() != 2 {
+            return false;
+        }
+        let a = self.doc.find_object(self.selected_ids[0]);
+        let b = self.doc.find_object(self.selected_ids[1]);
+        matches!(
+            (a.map(|o| &o.shape), b.map(|o| &o.shape)),
+            (Some(ShapeKind::Text(_)), Some(_)) | (Some(_), Some(ShapeKind::Text(_)))
+        )
+    }
+
+    fn fit_selected_text_to_path(&mut self) {
+        if self.selected_ids.len() != 2 {
+            return;
+        }
+        let Some(a) = self.doc.find_object(self.selected_ids[0]).cloned() else {
+            return;
+        };
+        let Some(b) = self.doc.find_object(self.selected_ids[1]).cloned() else {
+            return;
+        };
+        let (text_id, path_obj) = if matches!(a.shape, ShapeKind::Text(_)) {
+            (a.id, b)
+        } else if matches!(b.shape, ShapeKind::Text(_)) {
+            (b.id, a)
+        } else {
+            return;
+        };
+        let prev = self.doc.clone();
+        let ok = self
+            .doc
+            .find_object_mut(text_id)
+            .map(|t| attach_text_to_path(t, &path_obj))
+            .unwrap_or(false);
+        if ok {
+            self.history.push_snapshot("Fit Text to Path", prev);
+            self.selected_ids = vec![text_id];
+            self.status_message = "Attached Text to Path (Live)".to_string();
+        }
+    }
+
+    fn reorder_selected(&mut self, op: OrderOp) {
+        let Some(&id) = self.selected_ids.last() else {
+            return;
+        };
+        let prev = self.doc.clone();
+        if reorder_object(&mut self.doc, id, op) {
+            self.history.push_snapshot("Reorder", prev);
+        }
+    }
+
+    fn run_align(&mut self, mode: AlignMode, label: &str) {
+        let prev = self.doc.clone();
+        if align_objects(&mut self.doc, &self.selected_ids, mode) {
+            self.history.push_snapshot(label, prev);
+            self.status_message = label.to_string();
+        }
+    }
+
+    fn run_shaping(&mut self, op: ShapingOp) {
+        if self.selected_ids.len() < 2 {
+            return;
+        }
+        let objs: Vec<_> = self
+            .selected_ids
+            .iter()
+            .filter_map(|&id| self.doc.find_object(id).cloned())
+            .collect();
+        if objs.len() < 2 {
+            return;
+        }
+        let Some(result) = apply_shaping(&objs, op) else {
+            return;
+        };
+        let prev = self.doc.clone();
+        for layer in &mut self.doc.active_page_mut().layers {
+            layer.objects.retain(|o| !self.selected_ids.contains(&o.id));
+        }
+        let new_ids: Vec<Uuid> = result.iter().map(|o| o.id).collect();
+        self.doc.active_layer_mut().objects.extend(result);
+        let label = match op {
+            ShapingOp::Weld => "Weld",
+            ShapingOp::Trim => "Trim",
+            ShapingOp::Intersect => "Intersect",
+            ShapingOp::Simplify => "Simplify",
+        };
+        self.history.push_snapshot(label, prev);
+        self.selected_ids = new_ids;
+        self.status_message = format!("Applied {}", label);
+    }
+
+    fn apply_palette_color(&mut self, color: Option<Color>, is_outline: bool) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        // In Interactive Fill (G), left-clicking a palette color updates the selected gradient stop!
+        if !is_outline && self.active_tool == ToolKind::InteractiveFill && self.selected_ids.len() == 1 {
+            if let (Some(c), Some(stop_idx)) = (color, self.canvas.selected_gradient_stop) {
+                let id = self.selected_ids[0];
+                let mut updated = false;
+                let prev = self.doc.clone();
+                if let Some(obj) = self.doc.find_object_mut(id) {
+                    if let Some(FillStyle::Fountain(ref mut ff)) = obj.style.fill {
+                        ff.ensure_stops();
+                        if let Some(st) = ff.stops.get_mut(stop_idx) {
+                            st.color = c;
+                            ff.ensure_stops();
+                            updated = true;
+                        }
+                    }
+                }
+                if updated {
+                    self.history.push_snapshot("Change Gradient Stop Color", prev);
+                    return;
+                }
+            }
+        }
+
+        let prev = self.doc.clone();
+        for &id in &self.selected_ids {
+            if let Some(obj) = self.doc.find_object_mut(id) {
+                if is_outline {
+                    obj.style.stroke = color.map(|c| {
+                        let mut next = obj
+                            .style
+                            .stroke
+                            .clone()
+                            .unwrap_or_else(|| StrokeStyle::solid(c, 0.35));
+                        next.color = c;
+                        next.width_mm = next.width_mm.max(0.35);
+                        next
+                    });
+                } else {
+                    obj.style.fill = color.map(FillStyle::Solid);
+                }
+            }
+        }
+        self.history.push_snapshot(
+            if is_outline {
+                "Change Outline"
+            } else {
+                "Change Fill"
+            },
+            prev,
+        );
+    }
+
+    fn draw_menu_and_toolbars(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("top_bars").show(ctx, |ui| {
+            // 1. Menu Bar
+            egui::menu::bar(ui, |ui| {
+                ui.menu_button("File", |ui| {
+                    if ui.button("New / Presets... (Ctrl+N)").clicked() {
+                        self.new_document();
+                        ui.close_menu();
+                    }
+                    if ui.button("Open... (Ctrl+O)").clicked() {
+                        self.open_document();
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Open Recent", |ui| {
+                        if self.recent_files.is_empty() {
+                            ui.label(egui::RichText::new("(No recent files)").weak().small());
+                        } else {
+                            let mut to_open: Option<PathBuf> = None;
+                            for p in &self.recent_files {
+                                let label = p
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("Untitled.vdek");
+                                if ui
+                                    .button(label)
+                                    .on_hover_text(p.to_string_lossy().as_ref())
+                                    .clicked()
+                                {
+                                    to_open = Some(p.clone());
+                                    ui.close_menu();
+                                }
+                            }
+                            if let Some(p) = to_open {
+                                self.open_path(p);
+                            }
+                            ui.separator();
+                            if ui.button("Clear Recent").clicked() {
+                                self.recent_files.clear();
+                                save_recent_files(&self.recent_files);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    if ui.button("Save (Ctrl+S)").clicked() {
+                        self.save_document(false);
+                        ui.close_menu();
+                    }
+                    if ui.button("Save As... (Ctrl+Shift+S)").clicked() {
+                        self.save_document(true);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.autosave_enabled, "Autosave (every 60s)");
+                    if ui
+                        .add_enabled(autosave_path().exists(), egui::Button::new("Recover Autosave"))
+                        .clicked()
+                    {
+                        self.recover_autosave();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Import CDR / SVG / Image... (Ctrl+I)").clicked() {
+                        self.import_asset();
+                        ui.close_menu();
+                    }
+                    if ui.button("Export... (Ctrl+E)").clicked() {
+                        self.export_dialog.open = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Print... (Ctrl+P)").clicked() {
+                        self.print_dialog.open_dialog();
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Edit", |ui| {
+                    if ui
+                        .add_enabled(self.history.can_undo(), egui::Button::new("Undo (Ctrl+Z)"))
+                        .clicked()
+                    {
+                        self.history.undo(&mut self.doc);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            self.history.can_redo(),
+                            egui::Button::new("Redo (Ctrl+Shift+Z)"),
+                        )
+                        .clicked()
+                    {
+                        self.history.redo(&mut self.doc);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    let has_sel = !self.selected_ids.is_empty();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Cut (Ctrl+X)"))
+                        .clicked()
+                    {
+                        self.cut_selected();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Copy (Ctrl+C)"))
+                        .clicked()
+                    {
+                        self.copy_selected();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(!self.clipboard.is_empty(), egui::Button::new("Paste (Ctrl+V)"))
+                        .clicked()
+                    {
+                        self.paste_clipboard();
+                        ui.close_menu();
+                    }
+                    if ui.button("Select All (Ctrl+A)").clicked() {
+                        self.select_all();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Duplicate (Ctrl+D)"))
+                        .clicked()
+                    {
+                        self.duplicate_selected();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Delete (Del)"))
+                        .clicked()
+                    {
+                        self.delete_selected();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Outline Pen... (F12)"))
+                        .clicked()
+                    {
+                        self.open_outline_pen_dialog();
+                        ui.close_menu();
+                    }
+                    if ui.button("Find & Replace Color...").clicked() {
+                        if let Some(first) = collect_document_colors(&self.doc).first() {
+                            self.find_replace_color.from_color = [first.r, first.g, first.b];
+                        }
+                        self.find_replace_color.open = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("View", |ui| {
+                    if ui
+                        .checkbox(&mut self.canvas.viewport.wireframe, "Wireframe View (Shift+F9)")
+                        .changed()
+                    {
+                        self.status_message = if self.canvas.viewport.wireframe {
+                            "Wireframe View: ON".to_string()
+                        } else {
+                            "Wireframe View: OFF".to_string()
+                        };
+                    }
+                    ui.separator();
+                    if ui.button("Zoom to Page (Shift+F4)").clicked() {
+                        self.canvas.zoom_to_page(&self.doc);
+                        ui.close_menu();
+                    }
+                    if ui.button("Zoom to All Objects (F4)").clicked() {
+                        self.canvas.zoom_to_all(&self.doc);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.checkbox(&mut self.doc.snap.show_grid, "Show Grid");
+                    ui.checkbox(&mut self.doc.snap.snap_to_grid, "Snap to Grid");
+                    ui.checkbox(
+                        &mut self.doc.snap.snap_to_objects,
+                        "Smart Guides (Snap to Objects)",
+                    );
+                    ui.checkbox(&mut self.doc.snap.snap_to_guidelines, "Snap to Guidelines");
+                    ui.checkbox(&mut self.doc.snap.snap_to_page, "Snap to Page");
+                    if ui.button("Clear Guidelines").clicked() {
+                        let prev = self.doc.clone();
+                        self.doc.active_page_mut().guidelines.clear();
+                        self.history.push_snapshot("Clear Guidelines", prev);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    let mut use_gpu = self.canvas.renderer.is_gpu();
+                    if ui.checkbox(&mut use_gpu, "Use GPU Renderer (Vello/wgpu)").changed() {
+                        self.canvas.renderer.set_gpu(use_gpu);
+                        self.status_message =
+                            format!("Renderer: {}", self.canvas.renderer.backend_name());
+                    }
+                });
+                ui.menu_button("Arrange", |ui| {
+                    let has_sel = !self.selected_ids.is_empty();
+                    let multi = self.selected_ids.len() >= 2;
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Convert to Curves (Ctrl+Q)"))
+                        .clicked()
+                    {
+                        self.convert_selected_to_curves();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(multi, egui::Button::new("Group (Ctrl+G)"))
+                        .clicked()
+                    {
+                        self.group_selected();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(self.selected_ids.len() == 1, egui::Button::new("Ungroup (Ctrl+U)"))
+                        .clicked()
+                    {
+                        self.ungroup_selected();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(self.selected_ids.len() == 1, egui::Button::new("Break Contour Apart (Ctrl+K)"))
+                        .clicked()
+                    {
+                        self.break_selected_contour_apart();
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    ui.menu_button("Shaping", |ui| {
+                        if ui.add_enabled(multi, egui::Button::new("Weld")).clicked() {
+                            self.run_shaping(ShapingOp::Weld);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(multi, egui::Button::new("Trim")).clicked() {
+                            self.run_shaping(ShapingOp::Trim);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(multi, egui::Button::new("Intersect")).clicked() {
+                            self.run_shaping(ShapingOp::Intersect);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(multi, egui::Button::new("Simplify")).clicked() {
+                            self.run_shaping(ShapingOp::Simplify);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Order", |ui| {
+                        if ui.add_enabled(has_sel, egui::Button::new("To Front (Shift+PgUp)")).clicked() {
+                            self.reorder_selected(OrderOp::ToFront);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(has_sel, egui::Button::new("To Back (Shift+PgDn)")).clicked() {
+                            self.reorder_selected(OrderOp::ToBack);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(has_sel, egui::Button::new("Forward One (Ctrl+PgUp)")).clicked() {
+                            self.reorder_selected(OrderOp::ForwardOne);
+                            ui.close_menu();
+                        }
+                        if ui.add_enabled(has_sel, egui::Button::new("Back One (Ctrl+PgDn)")).clicked() {
+                            self.reorder_selected(OrderOp::BackOne);
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("PowerClip", |ui| {
+                        if ui
+                            .add_enabled(multi, egui::Button::new("Place Inside Frame"))
+                            .clicked()
+                        {
+                            self.powerclip_selected();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(
+                                self.selected_ids.len() == 1,
+                                egui::Button::new("Extract Contents"),
+                            )
+                            .clicked()
+                        {
+                            self.extract_selected_powerclip();
+                            ui.close_menu();
+                        }
+                    });
+                    ui.separator();
+                    if ui
+                        .add_enabled(multi, egui::Button::new("Fit Text to Path"))
+                        .clicked()
+                    {
+                        self.fit_selected_text_to_path();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Center to Page (P)"))
+                        .clicked()
+                    {
+                        self.run_align(AlignMode::CenterToPage, "Center to Page");
+                        ui.close_menu();
+                    }
+                    ui.menu_button("Mirror", |ui| {
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("Mirror Horizontally (Flip H)"))
+                            .clicked()
+                        {
+                            self.mirror_selected(true);
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(has_sel, egui::Button::new("Mirror Vertically (Flip V)"))
+                            .clicked()
+                        {
+                            self.mirror_selected(false);
+                            ui.close_menu();
+                        }
+                    });
+                    let can_dist = self.selected_ids.len() >= 3;
+                    ui.menu_button("Distribute", |ui| {
+                        if ui
+                            .add_enabled(can_dist, egui::Button::new("Distribute Spacing H"))
+                            .clicked()
+                        {
+                            self.run_distribute(DistributeMode::SpacingH, "Distribute Spacing H");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(can_dist, egui::Button::new("Distribute Centers H"))
+                            .clicked()
+                        {
+                            self.run_distribute(DistributeMode::CenterH, "Distribute Centers H");
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(can_dist, egui::Button::new("Distribute Spacing V"))
+                            .clicked()
+                        {
+                            self.run_distribute(DistributeMode::SpacingV, "Distribute Spacing V");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(can_dist, egui::Button::new("Distribute Centers V"))
+                            .clicked()
+                        {
+                            self.run_distribute(DistributeMode::CenterV, "Distribute Centers V");
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Effects (Blend & Warp)", |ui| {
+                        let two_sel = self.selected_ids.len() == 2;
+                        let one_sel = self.selected_ids.len() == 1;
+                        if ui
+                            .add_enabled(two_sel, egui::Button::new("Blend 2 Objects"))
+                            .clicked()
+                        {
+                            let steps = self.transform_state.blend_steps;
+                            self.blend_selected(steps);
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Envelope: Arc Up"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::ArcUp, "Envelope Arc Up");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Envelope: Arc Down"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::ArcDown, "Envelope Arc Down");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Envelope: Wave"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::Wave, "Envelope Wave");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Envelope: Bulge"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::Bulge, "Envelope Bulge");
+                            ui.close_menu();
+                        }
+                        ui.separator();
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Perspective: Top"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::PerspectiveTop, "Perspective Top");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Perspective: Right"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::PerspectiveRight, "Perspective Right");
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(one_sel, egui::Button::new("Perspective: Left"))
+                            .clicked()
+                        {
+                            self.warp_selected(EnvelopePreset::PerspectiveLeft, "Perspective Left");
+                            ui.close_menu();
+                        }
+                    });
+                });
+            });
+
+            ui.separator();
+
+            // 2. Standard Toolbar
+            ui.horizontal(|ui| {
+                if ui.button("New").clicked() {
+                    self.new_document();
+                }
+                if ui.button("Open").clicked() {
+                    self.open_document();
+                }
+                if ui.button("Save").clicked() {
+                    self.save_document(false);
+                }
+                if ui.button("Import").clicked() {
+                    self.import_asset();
+                }
+                if ui.button("Export").clicked() {
+                    self.export_dialog.open = true;
+                }
+                if ui.button("Print").clicked() {
+                    self.print_dialog.open_dialog();
+                }
+                ui.separator();
+                if ui
+                    .add_enabled(self.history.can_undo(), egui::Button::new("Undo"))
+                    .clicked()
+                {
+                    self.history.undo(&mut self.doc);
+                }
+                if ui
+                    .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                    .clicked()
+                {
+                    self.history.redo(&mut self.doc);
+                }
+                ui.separator();
+                let zoom_pct = (self.canvas.viewport.px_per_mm / 3.7795) * 100.0;
+                ui.label(format!("Zoom: {:.0}%", zoom_pct));
+                if ui.small_button("To Page").clicked() {
+                    self.canvas.zoom_to_page(&self.doc);
+                }
+                if ui.small_button("To All").clicked() {
+                    self.canvas.zoom_to_all(&self.doc);
+                }
+            });
+
+            ui.separator();
+
+            // 3. Dynamic Property Bar (CorelDRAW-style)
+            self.draw_property_bar(ui);
+        });
+    }
+
+    fn draw_property_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            // Smart Fill Tool Property Bar
+            if self.active_tool == ToolKind::SmartFill {
+                ui.label("Smart Fill:");
+                let mut fc = [
+                    self.canvas.smart_fill_color.r,
+                    self.canvas.smart_fill_color.g,
+                    self.canvas.smart_fill_color.b,
+                ];
+                ui.label("Fill:");
+                if ui.color_edit_button_srgb(&mut fc).changed() {
+                    self.canvas.smart_fill_color = Color::rgb(fc[0], fc[1], fc[2]);
+                }
+                let mut has_out = self.canvas.smart_fill_outline.is_some();
+                if ui.checkbox(&mut has_out, "Outline").changed() {
+                    self.canvas.smart_fill_outline = if has_out { Some(Color::BLACK) } else { None };
+                }
+                if let Some(oc) = self.canvas.smart_fill_outline {
+                    let mut oca = [oc.r, oc.g, oc.b];
+                    if ui.color_edit_button_srgb(&mut oca).changed() {
+                        self.canvas.smart_fill_outline = Some(Color::rgb(oca[0], oca[1], oca[2]));
+                    }
+                }
+                ui.separator();
+                ui.label(egui::RichText::new("Click any enclosed area between shapes to create a filled object.").weak().small());
+                return;
+            }
+
+            // Crop Tool Property Bar
+            if self.active_tool == ToolKind::Crop {
+                ui.label("Crop Tool:");
+                if let Some(cr) = self.canvas.crop_rect_mm {
+                    ui.label(format!("Area: {:.1} × {:.1} mm", cr.width(), cr.height()));
+                    if ui.button("Apply Crop (Enter)").clicked() {
+                        let prev = self.doc.clone();
+                        if crop_active_page(&mut self.doc, &self.font_engine, cr) {
+                            self.history.push_snapshot("Crop Objects", prev);
+                            self.selected_ids.clear();
+                            self.status_message = "Cropped objects".to_string();
+                        }
+                        self.canvas.crop_rect_mm = None;
+                    }
+                    if ui.button("Cancel (Esc)").clicked() {
+                        self.canvas.crop_rect_mm = None;
+                    }
+                } else {
+                    ui.label(egui::RichText::new("Drag a rectangle on the canvas to define the crop area.").weak().small());
+                }
+                return;
+            }
+
+            // Color Eyedropper Property Bar (always visible when Eyedropper is active)
+            if self.active_tool == ToolKind::Eyedropper {
+                ui.label("Eyedropper:");
+                ui.selectable_value(&mut self.canvas.eyedropper_mode, EyedropperMode::Sample, "Sample");
+                ui.selectable_value(&mut self.canvas.eyedropper_mode, EyedropperMode::Apply, "Apply");
+                ui.separator();
+                ui.label("Size:");
+                ui.selectable_value(&mut self.canvas.eyedropper_sample_size, SampleSize::One, "1×1");
+                ui.selectable_value(&mut self.canvas.eyedropper_sample_size, SampleSize::Three, "3×3");
+                ui.selectable_value(&mut self.canvas.eyedropper_sample_size, SampleSize::Five, "5×5");
+                ui.separator();
+                if let Some(c) = self.canvas.sampled_color {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    ui.painter().rect_filled(r, 2.0, Color32::from_rgb(c.r, c.g, c.b));
+                    ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0_f32, Color32::WHITE));
+                    let (cc, cm, cy, ck) = c.to_cmyk();
+                    ui.label(format!(
+                        "{} | CMYK({:.0},{:.0},{:.0},{:.0})",
+                        c.to_hex(),
+                        cc * 100.0,
+                        cm * 100.0,
+                        cy * 100.0,
+                        ck * 100.0
+                    ));
+                } else {
+                    ui.label(egui::RichText::new("Click canvas to sample color").weak());
+                }
+                if !self.canvas.sampled_history.is_empty() {
+                    ui.separator();
+                    ui.label("Recent:");
+                    let hist = self.canvas.sampled_history.clone();
+                    for hc in hist {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+                        ui.painter().rect_filled(r, 2.0, Color32::from_rgb(hc.r, hc.g, hc.b));
+                        ui.painter().rect_stroke(r, 2.0, Stroke::new(0.8_f32, Color32::from_rgb(120, 120, 130)));
+                        if resp.on_hover_text(hc.to_hex()).clicked() {
+                            self.canvas.sampled_color = Some(hc);
+                            self.canvas.eyedropper_mode = EyedropperMode::Apply;
+                        }
+                    }
+                }
+                return;
+            }
+
+            // Contour Tool Property Bar
+            if self.active_tool == ToolKind::Contour && self.selected_ids.len() == 1 {
+                let id = self.selected_ids[0];
+                if let Some(obj) = self.doc.find_object(id).cloned() {
+                    if let Some(mut ce) = obj.contour {
+                        let mut changed = false;
+                        ui.label("Contour:");
+                        if ui.selectable_label(ce.direction == ContourDirection::Outside, "Outside").clicked() {
+                            ce.direction = ContourDirection::Outside;
+                            changed = true;
+                        }
+                        if ui.selectable_label(ce.direction == ContourDirection::Inside, "Inside").clicked() {
+                            ce.direction = ContourDirection::Inside;
+                            changed = true;
+                        }
+                        ui.separator();
+                        if ui.selectable_label(ce.corner == ContourCorner::Round, "Round").clicked() {
+                            ce.corner = ContourCorner::Round;
+                            changed = true;
+                        }
+                        if ui.selectable_label(ce.corner == ContourCorner::Miter, "Miter").clicked() {
+                            ce.corner = ContourCorner::Miter;
+                            changed = true;
+                        }
+                        if ui.selectable_label(ce.corner == ContourCorner::Bevel, "Bevel").clicked() {
+                            ce.corner = ContourCorner::Bevel;
+                            changed = true;
+                        }
+                        ui.separator();
+                        ui.label("Steps:");
+                        if ui.add(egui::DragValue::new(&mut ce.steps).range(1..=20)).changed() {
+                            changed = true;
+                        }
+                        ui.label("Offset:");
+                        if ui
+                            .add(egui::DragValue::new(&mut ce.offset_mm).speed(0.2).range(0.3..=40.0).suffix(" mm"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let mut fc = [ce.fill_color.r, ce.fill_color.g, ce.fill_color.b];
+                        ui.label("Fill:");
+                        if ui.color_edit_button_srgb(&mut fc).changed() {
+                            ce.fill_color = Color::rgb(fc[0], fc[1], fc[2]);
+                            changed = true;
+                        }
+                        if changed {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.contour = Some(ce);
+                            }
+                            self.history.push_snapshot("Edit Contour", prev);
+                        }
+                        ui.separator();
+                        if ui.button("Break Apart (Ctrl+K)").clicked() {
+                            self.break_selected_contour_apart();
+                        }
+                        if ui.button("Clear").clicked() {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.contour = None;
+                            }
+                            self.history.push_snapshot("Clear Contour", prev);
+                        }
+                        return;
+                    } else if ui.button("+ Add Outside Contour").clicked() {
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            t.contour = Some(ContourEffect::default());
+                        }
+                        self.history.push_snapshot("Add Contour", prev);
+                        return;
+                    }
+                }
+                ui.label("Contour Tool: Drag outward/inward from an object to create a live Contour.");
+                return;
+            }
+
+            // Transparency Tool Property Bar
+            if self.active_tool == ToolKind::Transparency {
+                if self.selected_ids.len() == 1 {
+                    let id = self.selected_ids[0];
+                    if let Some(obj) = self.doc.find_object(id).cloned() {
+                        if let Some(mut ft) = obj.style.transparency {
+                            let mut changed = false;
+                            ui.label("Transparency:");
+                            if ui.selectable_label(ft.kind == FountainKind::Linear, "Linear").clicked() {
+                                ft.kind = FountainKind::Linear;
+                                changed = true;
+                            }
+                            if ui.selectable_label(ft.kind == FountainKind::Radial, "Radial").clicked() {
+                                ft.kind = FountainKind::Radial;
+                                changed = true;
+                            }
+                            let mut s_pct = (ft.start_opacity * 100.0).round();
+                            let mut e_pct = (ft.end_opacity * 100.0).round();
+                            ui.label("Start:");
+                            if ui
+                                .add(egui::DragValue::new(&mut s_pct).speed(1.0).range(0.0..=100.0).suffix("%"))
+                                .changed()
+                            {
+                                ft.start_opacity = (s_pct / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                            ui.label("End:");
+                            if ui
+                                .add(egui::DragValue::new(&mut e_pct).speed(1.0).range(0.0..=100.0).suffix("%"))
+                                .changed()
+                            {
+                                ft.end_opacity = (e_pct / 100.0).clamp(0.0, 1.0);
+                                changed = true;
+                            }
+                            if ui.button("Reverse").clicked() {
+                                std::mem::swap(&mut ft.start_opacity, &mut ft.end_opacity);
+                                changed = true;
+                            }
+                            if changed {
+                                let prev = self.doc.clone();
+                                if let Some(t) = self.doc.find_object_mut(id) {
+                                    t.style.transparency = Some(ft);
+                                }
+                                self.history.push_snapshot("Edit Transparency", prev);
+                            }
+                            if ui.button("Clear").clicked() {
+                                let prev = self.doc.clone();
+                                if let Some(t) = self.doc.find_object_mut(id) {
+                                    t.style.transparency = None;
+                                }
+                                self.history.push_snapshot("Clear Transparency", prev);
+                            }
+                            return;
+                        } else if ui.button("+ Add Fountain Fade").clicked() {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.transparency = Some(FountainTransparency::default());
+                            }
+                            self.history.push_snapshot("Add Fountain Transparency", prev);
+                            return;
+                        }
+                    }
+                }
+                ui.label("Transparency Tool: Drag across any object or photo to create a smooth fade.");
+                return;
+            }
+
+            // Interactive Fill (G) Property Bar
+            if self.active_tool == ToolKind::InteractiveFill && self.selected_ids.len() == 1 {
+                let id = self.selected_ids[0];
+                if let Some(obj) = self.doc.find_object(id).cloned() {
+                    if let Some(FillStyle::Fountain(mut ff)) = obj.style.fill {
+                        ff.ensure_stops();
+                        ui.label("Fountain Fill:");
+                        if ui.selectable_label(ff.kind == FountainKind::Linear, "Linear").clicked()
+                            && ff.kind != FountainKind::Linear
+                        {
+                            let prev = self.doc.clone();
+                            ff.kind = FountainKind::Linear;
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.fill = Some(FillStyle::Fountain(ff.clone()));
+                            }
+                            self.history.push_snapshot("Linear Fountain Fill", prev);
+                        }
+                        if ui.selectable_label(ff.kind == FountainKind::Radial, "Radial").clicked()
+                            && ff.kind != FountainKind::Radial
+                        {
+                            let prev = self.doc.clone();
+                            ff.kind = FountainKind::Radial;
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.fill = Some(FillStyle::Fountain(ff.clone()));
+                            }
+                            self.history.push_snapshot("Radial Fountain Fill", prev);
+                        }
+                        if ui.button("Reverse").clicked() {
+                            let prev = self.doc.clone();
+                            ff.reverse();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.fill = Some(FillStyle::Fountain(ff.clone()));
+                            }
+                            self.history.push_snapshot("Reverse Gradient", prev);
+                        }
+                        ui.separator();
+                        let stop_idx = self
+                            .canvas
+                            .selected_gradient_stop
+                            .unwrap_or(0)
+                            .min(ff.stops.len().saturating_sub(1));
+                        let mut c_arr = [
+                            ff.stops[stop_idx].color.r,
+                            ff.stops[stop_idx].color.g,
+                            ff.stops[stop_idx].color.b,
+                        ];
+                        let mut pos_pct = (ff.stops[stop_idx].offset * 100.0).round();
+                        ui.label(format!("Stop #{}:", stop_idx + 1));
+                        if ui.color_edit_button_srgb(&mut c_arr).changed() {
+                            let prev = self.doc.clone();
+                            ff.stops[stop_idx].color = Color::rgb(c_arr[0], c_arr[1], c_arr[2]);
+                            ff.ensure_stops();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.fill = Some(FillStyle::Fountain(ff.clone()));
+                            }
+                            self.history.push_snapshot("Edit Stop Color", prev);
+                        }
+                        let is_middle = stop_idx > 0 && stop_idx + 1 < ff.stops.len();
+                        if is_middle {
+                            if ui
+                                .add(
+                                    egui::DragValue::new(&mut pos_pct)
+                                        .speed(1.0)
+                                        .range(2.0..=98.0)
+                                        .suffix("%"),
+                                )
+                                .changed()
+                            {
+                                let prev = self.doc.clone();
+                                ff.stops[stop_idx].offset = (pos_pct / 100.0).clamp(0.02, 0.98);
+                                ff.ensure_stops();
+                                if let Some(t) = self.doc.find_object_mut(id) {
+                                    t.style.fill = Some(FillStyle::Fountain(ff.clone()));
+                                }
+                                self.history.push_snapshot("Move Gradient Stop", prev);
+                            }
+                            if ui.button("Delete Stop").clicked() {
+                                self.delete_gradient_stop(id, stop_idx);
+                            }
+                        } else {
+                            ui.label(format!("{:.0}%", pos_pct));
+                        }
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("Double-click line to add stop | Click palette to recolor")
+                                .weak()
+                                .small(),
+                        );
+                        return;
+                    }
+                }
+                ui.label("Interactive Fill (G): Drag across an object to create a Fountain Fill.");
+                return;
+            }
+
+            // Shape Tool (F10) Property Bar
+            if self.active_tool == ToolKind::Shape && self.selected_ids.len() == 1 {
+                let id = self.selected_ids[0];
+                if let Some((si, ni)) = self.canvas.selected_node {
+                    if let Some(obj) = self.doc.find_object(id) {
+                        if let ShapeKind::Path(ref vp) = obj.shape {
+                            if let Some(node) = vp.subpaths.get(si).and_then(|s| s.nodes.get(ni)) {
+                                let kind = node.kind;
+                                ui.label("Node:");
+                                if ui.selectable_label(kind == NodeKind::Cusp, "Cusp").clicked() {
+                                    self.set_selected_node_kind(id, si, ni, NodeKind::Cusp);
+                                }
+                                if ui.selectable_label(kind == NodeKind::Smooth, "Smooth").clicked() {
+                                    self.set_selected_node_kind(id, si, ni, NodeKind::Smooth);
+                                }
+                                if ui
+                                    .selectable_label(kind == NodeKind::Symmetrical, "Symmetrical")
+                                    .clicked()
+                                {
+                                    self.set_selected_node_kind(id, si, ni, NodeKind::Symmetrical);
+                                }
+                                ui.separator();
+                                if ui.button("Delete Node").clicked() {
+                                    self.delete_selected_node(id, si, ni);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                }
+                ui.label("Shape Tool (F10): Click a node to edit handles, or click Convert to Curves (Ctrl+Q).");
+                return;
+            }
+
+            // Multi-selection Property Bar: Shaping + Group + Align
+            if self.selected_ids.len() >= 2 {
+                ui.label(format!("{} objects selected  |", self.selected_ids.len()));
+                if ui.button("Weld").clicked() {
+                    self.run_shaping(ShapingOp::Weld);
+                }
+                if ui.button("Trim").clicked() {
+                    self.run_shaping(ShapingOp::Trim);
+                }
+                if ui.button("Intersect").clicked() {
+                    self.run_shaping(ShapingOp::Intersect);
+                }
+                if ui.button("Simplify").clicked() {
+                    self.run_shaping(ShapingOp::Simplify);
+                }
+                ui.separator();
+                if ui.button("Group (Ctrl+G)").clicked() {
+                    self.group_selected();
+                }
+                if ui.button("Flip H").on_hover_text("Mirror Horizontally").clicked() {
+                    self.mirror_selected(true);
+                }
+                if ui.button("Flip V").on_hover_text("Mirror Vertically").clicked() {
+                    self.mirror_selected(false);
+                }
+                if ui.button("PowerClip Inside").clicked() {
+                    self.powerclip_selected();
+                }
+                if self.selected_ids.len() == 2 {
+                    ui.separator();
+                    ui.label("Steps:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.transform_state.blend_steps).range(1..=50),
+                    );
+                    if ui
+                        .button("Blend")
+                        .on_hover_text("Create morphed Blend steps between 2 selected objects")
+                        .clicked()
+                    {
+                        let steps = self.transform_state.blend_steps;
+                        self.blend_selected(steps);
+                    }
+                }
+                if self.can_fit_text_to_path() && ui.button("Fit Text to Path").clicked() {
+                    self.fit_selected_text_to_path();
+                }
+                if ui.button("Center Page (P)").clicked() {
+                    self.run_align(AlignMode::CenterToPage, "Center to Page");
+                }
+                return;
+            }
+
+            // Single-object Property Bar
+            if self.selected_ids.len() == 1 {
+                let id = self.selected_ids[0];
+                if let Some(obj) = self.doc.find_object(id).cloned() {
+                    let bounds = self.font_engine.object_world_bounds(&obj);
+                    let mut cx = (bounds.x0 + bounds.x1) / 2.0;
+                    let mut cy = (bounds.y0 + bounds.y1) / 2.0;
+                    let orig_w = bounds.width().max(0.5);
+                    let orig_h = bounds.height().max(0.5);
+                    let mut w = orig_w;
+                    let mut h = orig_h;
+                    let mut angle = obj.rotation_degrees();
+
+                    ui.label("X:");
+                    if ui
+                        .add(egui::DragValue::new(&mut cx).speed(0.5).suffix(" mm"))
+                        .changed()
+                    {
+                        let dx = cx - (bounds.x0 + bounds.x1) / 2.0;
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            t.translate(dx, 0.0);
+                        }
+                        self.history.push_snapshot("Move X", prev);
+                    }
+                    ui.label("Y:");
+                    if ui
+                        .add(egui::DragValue::new(&mut cy).speed(0.5).suffix(" mm"))
+                        .changed()
+                    {
+                        let dy = cy - (bounds.y0 + bounds.y1) / 2.0;
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            t.translate(0.0, dy);
+                        }
+                        self.history.push_snapshot("Move Y", prev);
+                    }
+                    ui.separator();
+                    ui.label("W:");
+                    if ui
+                        .add(egui::DragValue::new(&mut w).speed(0.5).range(1.0..=5000.0).suffix(" mm"))
+                        .changed()
+                    {
+                        let target_h = if self.canvas.lock_aspect_ratio {
+                            (orig_h * (w / orig_w)).max(0.5)
+                        } else {
+                            orig_h
+                        };
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            self.font_engine.resize_object_to(t, w, target_h);
+                        }
+                        self.history.push_snapshot("Resize Width", prev);
+                    }
+                    ui.label("H:");
+                    if ui
+                        .add(egui::DragValue::new(&mut h).speed(0.5).range(1.0..=5000.0).suffix(" mm"))
+                        .changed()
+                    {
+                        let target_w = if self.canvas.lock_aspect_ratio {
+                            (orig_w * (h / orig_h)).max(0.5)
+                        } else {
+                            orig_w
+                        };
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            self.font_engine.resize_object_to(t, target_w, h);
+                        }
+                        self.history.push_snapshot("Resize Height", prev);
+                    }
+                    let lock_icon = if self.canvas.lock_aspect_ratio { "Lock" } else { "Free" };
+                    if ui
+                        .selectable_label(self.canvas.lock_aspect_ratio, lock_icon)
+                        .on_hover_text("Lock Ratio (Proportional Scaling)")
+                        .clicked()
+                    {
+                        self.canvas.lock_aspect_ratio = !self.canvas.lock_aspect_ratio;
+                    }
+                    ui.separator();
+                    ui.label("Angle:");
+                    if ui
+                        .add(egui::DragValue::new(&mut angle).speed(1.0).suffix("°"))
+                        .changed()
+                    {
+                        let delta = (angle - obj.rotation_degrees()).to_radians();
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            t.rotate_around_pivot(delta);
+                        }
+                        self.history.push_snapshot("Rotate", prev);
+                    }
+                    if ui.button("Flip H").on_hover_text("Mirror Horizontally").clicked() {
+                        self.mirror_selected(true);
+                    }
+                    if ui.button("Flip V").on_hover_text("Mirror Vertically").clicked() {
+                        self.mirror_selected(false);
+                    }
+                    ui.separator();
+                    if matches!(
+                        obj.shape,
+                        ShapeKind::Rectangle { .. }
+                            | ShapeKind::Ellipse { .. }
+                            | ShapeKind::Polygon { .. }
+                            | ShapeKind::Text(_)
+                    ) && ui.button("Convert to Curves (Ctrl+Q)").clicked()
+                    {
+                        self.convert_selected_to_curves();
+                    }
+                    if let ShapeKind::Rectangle {
+                        mut corner_radius,
+                        mut corner_style,
+                        ..
+                    } = obj.shape
+                    {
+                        let mut changed = false;
+                        ui.separator();
+                        ui.label("R:");
+                        if ui
+                            .add(egui::DragValue::new(&mut corner_radius).speed(0.2).range(0.0..=200.0).suffix(" mm"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui.selectable_label(corner_style == CornerStyle::Round, "Round").clicked() {
+                            corner_style = CornerStyle::Round;
+                            changed = true;
+                        }
+                        if ui.selectable_label(corner_style == CornerStyle::Scalloped, "Scallop").clicked() {
+                            corner_style = CornerStyle::Scalloped;
+                            changed = true;
+                        }
+                        if ui.selectable_label(corner_style == CornerStyle::Chamfered, "Chamfer").clicked() {
+                            corner_style = CornerStyle::Chamfered;
+                            changed = true;
+                        }
+                        if changed {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                if let ShapeKind::Rectangle {
+                                    corner_radius: ref mut r,
+                                    corner_style: ref mut cs,
+                                    ..
+                                } = t.shape
+                                {
+                                    *r = corner_radius;
+                                    *cs = corner_style;
+                                }
+                            }
+                            self.history.push_snapshot("Edit Rectangle Corners", prev);
+                        }
+                    } else if let ShapeKind::Ellipse {
+                        mut start_angle_deg,
+                        mut end_angle_deg,
+                        mut mode,
+                        ..
+                    } = obj.shape
+                    {
+                        let mut changed = false;
+                        ui.separator();
+                        if ui.selectable_label(mode == EllipseMode::Full, "Full").clicked() {
+                            mode = EllipseMode::Full;
+                            start_angle_deg = 0.0;
+                            end_angle_deg = 360.0;
+                            changed = true;
+                        }
+                        if ui.selectable_label(mode == EllipseMode::Pie, "Pie").clicked() {
+                            mode = EllipseMode::Pie;
+                            if (end_angle_deg - start_angle_deg).rem_euclid(360.0) < 1.0 {
+                                start_angle_deg = 0.0;
+                                end_angle_deg = 270.0;
+                            }
+                            changed = true;
+                        }
+                        if ui.selectable_label(mode == EllipseMode::Arc, "Arc").clicked() {
+                            mode = EllipseMode::Arc;
+                            if (end_angle_deg - start_angle_deg).rem_euclid(360.0) < 1.0 {
+                                start_angle_deg = 0.0;
+                                end_angle_deg = 270.0;
+                            }
+                            changed = true;
+                        }
+                        if changed {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                if let ShapeKind::Ellipse {
+                                    start_angle_deg: ref mut sa,
+                                    end_angle_deg: ref mut ea,
+                                    mode: ref mut m,
+                                    ..
+                                } = t.shape
+                                {
+                                    *sa = start_angle_deg;
+                                    *ea = end_angle_deg;
+                                    *m = mode;
+                                }
+                            }
+                            self.history.push_snapshot("Edit Ellipse Mode", prev);
+                        }
+                    }
+                    if let vector_core::ShapeKind::Text(mut td) = obj.shape.clone() {
+                        let mut changed = false;
+                        ui.separator();
+                        let mut hovered_font: Option<String> = None;
+                        let mut clicked_font: Option<String> = None;
+                        let combo_resp = egui::ComboBox::from_id_salt("prop_bar_font_combo")
+                            .width(150.0)
+                            .selected_text(&td.font_family)
+                            .show_ui(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.font_search)
+                                            .hint_text("Search font...")
+                                            .desired_width(130.0),
+                                    );
+                                    if !self.font_search.is_empty() && ui.small_button("X").clicked() {
+                                        self.font_search.clear();
+                                    }
+                                });
+                                ui.separator();
+                                let q = self.font_search.trim().to_lowercase();
+                                egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                    let mut any = false;
+                                    for fam in self.font_engine.families() {
+                                        if !q.is_empty() && !fam.to_lowercase().contains(&q) {
+                                            continue;
+                                        }
+                                        any = true;
+                                        let resp = ui.selectable_label(&td.font_family == fam, fam);
+                                        if resp.clicked() {
+                                            clicked_font = Some(fam.clone());
+                                        } else if resp.hovered() {
+                                            hovered_font = Some(fam.clone());
+                                        }
+                                    }
+                                    if !any {
+                                        ui.label(egui::RichText::new("No matching font").weak().small());
+                                    }
+                                });
+                            });
+
+                        if let Some(fam) = clicked_font {
+                            let mut prev = self.doc.clone();
+                            if let Some((_, bid, bfont)) = self.font_preview_backup.take() {
+                                if bid == id {
+                                    if let Some(po) = prev.find_object_mut(id) {
+                                        if let ShapeKind::Text(ref mut ptd) = po.shape {
+                                            ptd.font_family = bfont;
+                                        }
+                                    }
+                                }
+                            }
+                            td.font_family = fam;
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.shape = ShapeKind::Text(td.clone());
+                            }
+                            self.history.push_snapshot("Change Font", prev);
+                        } else if let Some(fam) = hovered_font {
+                            if self.font_preview_backup.is_none() {
+                                self.font_preview_backup =
+                                    Some(("prop_bar", id, td.font_family.clone()));
+                            }
+                            if td.font_family != fam {
+                                td.font_family = fam;
+                                if let Some(t) = self.doc.find_object_mut(id) {
+                                    t.shape = ShapeKind::Text(td.clone());
+                                }
+                            }
+                        } else if combo_resp.inner.is_none() {
+                            if matches!(self.font_preview_backup, Some(("prop_bar", _, _))) {
+                                if let Some((_, bid, bfont)) = self.font_preview_backup.take() {
+                                    if let Some(t) = self.doc.find_object_mut(bid) {
+                                        if let ShapeKind::Text(ref mut ttd) = t.shape {
+                                            ttd.font_family = bfont;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut td.font_size_mm)
+                                    .speed(0.5)
+                                    .range(2.0..=200.0)
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui.toggle_value(&mut td.bold, "B").changed() {
+                            changed = true;
+                        }
+                        if ui.toggle_value(&mut td.italic, "I").changed() {
+                            changed = true;
+                        }
+                        ui.separator();
+                        ui.label("Text:");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut td.content).desired_width(120.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if let Some(ref mut top) = td.on_path {
+                            ui.separator();
+                            let mut off_pct = top.offset_ratio * 100.0;
+                            if ui
+                                .add(egui::DragValue::new(&mut off_pct).speed(0.5).range(0.0..=100.0).prefix("Off:").suffix("%"))
+                                .changed()
+                            {
+                                top.offset_ratio = off_pct / 100.0;
+                                changed = true;
+                            }
+                            if ui
+                                .add(egui::DragValue::new(&mut top.distance_mm).speed(0.2).range(-50.0..=50.0).prefix("Dist:").suffix("mm"))
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui.toggle_value(&mut top.flip_side, "Flip").changed() {
+                                changed = true;
+                            }
+                            if ui.button("Detach").clicked() {
+                                td.on_path = None;
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.shape = ShapeKind::Text(td);
+                            }
+                            self.history.push_snapshot("Edit Text", prev);
+                        }
+                    }
+                    if matches!(obj.shape, ShapeKind::Group(_))
+                        && ui.button("Ungroup (Ctrl+U)").clicked()
+                    {
+                        self.ungroup_selected();
+                    }
+                    if matches!(obj.shape, ShapeKind::Bitmap(_)) {
+                        if ui.button("Trace Bitmap (Color)").clicked() {
+                            self.trace_selected_bitmap(TraceMode::Color);
+                        }
+                        if ui.button("Trace Bitmap (B&W)").clicked() {
+                            self.trace_selected_bitmap(TraceMode::BlackAndWhite);
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // Tool-specific Property Bar when nothing is selected
+            if self.active_tool == ToolKind::Polygon {
+                ui.label("Polygon/Star:");
+                ui.add(egui::DragValue::new(&mut self.canvas.polygon_sides).range(3..=24).prefix("Sides: "));
+                if ui.selectable_label(self.canvas.polygon_inner_ratio >= 0.995, "Polygon").clicked() {
+                    self.canvas.polygon_inner_ratio = 1.0;
+                }
+                if ui.selectable_label(self.canvas.polygon_inner_ratio < 0.995, "Star").clicked() {
+                    self.canvas.polygon_inner_ratio = 0.45;
+                }
+                return;
+            }
+
+            // Default Property Bar when nothing is selected: Page Size & Orientation (CorelDRAW-style)
+            let mut pw = self.doc.active_page().width_mm;
+            let mut ph = self.doc.active_page().height_mm;
+            let is_landscape = pw > ph;
+            let preset_label = match (pw.round() as i32, ph.round() as i32) {
+                (210, 297) | (297, 210) => "A4",
+                (297, 420) | (420, 297) => "A3",
+                (420, 594) | (594, 420) => "A2",
+                (215, 330) | (330, 215) => "F4 / Folio",
+                _ => "Custom",
+            };
+            ui.label("Page:");
+            egui::ComboBox::from_id_salt("doc_page_preset_combo")
+                .width(86.0)
+                .selected_text(preset_label)
+                .show_ui(ui, |ui| {
+                    for (name, w, h) in [
+                        ("A4 (210×297)", 210.0, 297.0),
+                        ("F4 (215×330)", 215.0, 330.0),
+                        ("A3 (297×420)", 297.0, 420.0),
+                        ("A2 (420×594)", 420.0, 594.0),
+                    ] {
+                        if ui.selectable_label(false, name).clicked() {
+                            let prev = self.doc.clone();
+                            let p = self.doc.active_page_mut();
+                            if is_landscape {
+                                p.width_mm = h;
+                                p.height_mm = w;
+                            } else {
+                                p.width_mm = w;
+                                p.height_mm = h;
+                            }
+                            self.history.push_snapshot("Change Page Size", prev);
+                            self.canvas.zoom_to_page(&self.doc);
+                        }
+                    }
+                });
+            if ui
+                .add(egui::DragValue::new(&mut pw).speed(1.0).range(20.0..=5000.0).prefix("W:").suffix(" mm"))
+                .changed()
+            {
+                let prev = self.doc.clone();
+                self.doc.active_page_mut().width_mm = pw;
+                self.history.push_snapshot("Change Page Width", prev);
+            }
+            if ui
+                .add(egui::DragValue::new(&mut ph).speed(1.0).range(20.0..=5000.0).prefix("H:").suffix(" mm"))
+                .changed()
+            {
+                let prev = self.doc.clone();
+                self.doc.active_page_mut().height_mm = ph;
+                self.history.push_snapshot("Change Page Height", prev);
+            }
+            if ui.selectable_label(!is_landscape, "Portrait").clicked() && is_landscape {
+                let prev = self.doc.clone();
+                let p = self.doc.active_page_mut();
+                std::mem::swap(&mut p.width_mm, &mut p.height_mm);
+                self.history.push_snapshot("Page Portrait", prev);
+                self.canvas.zoom_to_page(&self.doc);
+            }
+            if ui.selectable_label(is_landscape, "Landscape").clicked() && !is_landscape {
+                let prev = self.doc.clone();
+                let p = self.doc.active_page_mut();
+                std::mem::swap(&mut p.width_mm, &mut p.height_mm);
+                self.history.push_snapshot("Page Landscape", prev);
+                self.canvas.zoom_to_page(&self.doc);
+            }
+            ui.separator();
+            ui.label(format!("Tool: {}", self.active_tool.label()));
+        });
+    }
+
+    fn set_selected_node_kind(&mut self, id: Uuid, si: usize, ni: usize, kind: NodeKind) {
+        let prev = self.doc.clone();
+        if let Some(obj) = self.doc.find_object_mut(id) {
+            if let ShapeKind::Path(ref mut vp) = obj.shape {
+                if let Some(n) = vp.subpaths.get_mut(si).and_then(|s| s.nodes.get_mut(ni)) {
+                    n.kind = kind;
+                    n.sync_opposite_handle(true);
+                }
+            }
+        }
+        self.history.push_snapshot("Change Node Type", prev);
+    }
+
+    fn delete_selected_node(&mut self, id: Uuid, si: usize, ni: usize) {
+        let prev = self.doc.clone();
+        let mut deleted = false;
+        if let Some(obj) = self.doc.find_object_mut(id) {
+            if let ShapeKind::Path(ref mut vp) = obj.shape {
+                if let Some(sp) = vp.subpaths.get_mut(si) {
+                    if sp.nodes.len() > 2 && ni < sp.nodes.len() {
+                        sp.nodes.remove(ni);
+                        deleted = true;
+                    }
+                }
+            }
+        }
+        if deleted {
+            self.history.push_snapshot("Delete Node", prev);
+            self.canvas.selected_node = None;
+        }
+    }
+
+    fn delete_gradient_stop(&mut self, id: Uuid, stop_idx: usize) -> bool {
+        let prev = self.doc.clone();
+        let mut deleted = false;
+        if let Some(obj) = self.doc.find_object_mut(id) {
+            if let Some(FillStyle::Fountain(ref mut ff)) = obj.style.fill {
+                ff.ensure_stops();
+                if stop_idx > 0 && stop_idx + 1 < ff.stops.len() && ff.stops.len() > 2 {
+                    ff.stops.remove(stop_idx);
+                    ff.ensure_stops();
+                    deleted = true;
+                }
+            }
+        }
+        if deleted {
+            self.history.push_snapshot("Delete Gradient Stop", prev);
+            self.canvas.selected_gradient_stop = Some(0);
+            self.status_message = "Deleted gradient stop".to_string();
+        }
+        deleted
+    }
+
+    fn draw_toolbox(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("toolbox")
+            .resizable(false)
+            .exact_width(44.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    for tool in [
+                        ToolKind::Pick,
+                        ToolKind::Shape,
+                        ToolKind::Crop,
+                        ToolKind::Zoom,
+                        ToolKind::Freehand,
+                        ToolKind::Pen,
+                        ToolKind::Rectangle,
+                        ToolKind::Ellipse,
+                        ToolKind::Polygon,
+                        ToolKind::Text,
+                        ToolKind::Contour,
+                        ToolKind::InteractiveFill,
+                        ToolKind::Transparency,
+                        ToolKind::SmartFill,
+                        ToolKind::Eyedropper,
+                    ] {
+                        let selected = self.active_tool == tool;
+                        if toolbox_icon_button(ui, tool, selected).clicked() {
+                            self.active_tool = tool;
+                            if tool == ToolKind::Eyedropper {
+                                self.canvas.eyedropper_mode = EyedropperMode::Sample;
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+    }
+
+    fn draw_color_palette(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("color_palette")
+            .resizable(false)
+            .exact_width(30.0)
+            .show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space(4.0);
+                    let (x_rect, x_resp) =
+                        ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                    ui.painter().rect_filled(x_rect, 2.0, Color32::WHITE);
+                    ui.painter().line_segment(
+                        [x_rect.left_top(), x_rect.right_bottom()],
+                        Stroke::new(1.5_f32, Color32::RED),
+                    );
+                    ui.painter().line_segment(
+                        [x_rect.right_top(), x_rect.left_bottom()],
+                        Stroke::new(1.5_f32, Color32::RED),
+                    );
+                    let x_resp = x_resp.on_hover_text("Left-click: No Fill | Right-click: No Outline");
+                    if x_resp.clicked() {
+                        self.apply_palette_color(None, false);
+                    } else if x_resp.secondary_clicked() {
+                        self.apply_palette_color(None, true);
+                    }
+
+                    ui.add_space(4.0);
+                    let pal_label = if self.use_cmyk_palette { "CMYK" } else { "RGB" };
+                    if ui
+                        .small_button(pal_label)
+                        .on_hover_text("Switch RGB / CMYK Palette")
+                        .clicked()
+                    {
+                        self.use_cmyk_palette = !self.use_cmyk_palette;
+                    }
+                    ui.add_space(2.0);
+                    let palette = if self.use_cmyk_palette {
+                        cmyk_palette()
+                    } else {
+                        default_palette()
+                    };
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        for (name, color) in palette {
+                            let (rect, resp) =
+                                ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+                            let c32 = Color32::from_rgba_unmultiplied(color.r, color.g, color.b, color.a);
+                            ui.painter().rect_filled(rect, 2.0, c32);
+                            ui.painter().rect_stroke(
+                                rect,
+                                2.0,
+                                Stroke::new(0.8_f32, Color32::from_rgb(80, 82, 90)),
+                            );
+                            let resp = resp.on_hover_text(format!(
+                                "{}\nLeft-click: Fill | Right-click: Outline",
+                                name
+                            ));
+                            if resp.clicked() {
+                                self.apply_palette_color(Some(color), false);
+                            } else if resp.secondary_clicked() {
+                                self.apply_palette_color(Some(color), true);
+                            }
+                            ui.add_space(2.0);
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_dockers(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::right("dockers_panel")
+            .default_width(250.0)
+            .min_width(190.0)
+            .show(ctx, |ui| {
+                let mut viewer = DockerContext {
+                    doc: &mut self.doc,
+                    history: &mut self.history,
+                    selected_ids: &mut self.selected_ids,
+                    fonts: &self.font_engine,
+                    contour_dir: &mut self.contour_dir,
+                    contour_steps: &mut self.contour_steps,
+                    contour_offset_mm: &mut self.contour_offset_mm,
+                    font_preview_backup: &mut self.font_preview_backup,
+                    font_search: &mut self.font_search,
+                    transform_state: &mut self.transform_state,
+                };
+                DockArea::new(&mut self.dock_state)
+                    .style(DockStyle::from_egui(ui.style().as_ref()))
+                    .show_inside(ui, &mut viewer);
+            });
+    }
+
+    fn draw_bottom_bars(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("bottom_bars").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                let mut switch_to = None;
+                for (idx, page) in self.doc.pages.iter().enumerate() {
+                    let active = idx == self.doc.active_page_index;
+                    if ui.selectable_label(active, &page.name).clicked() {
+                        switch_to = Some(idx);
+                    }
+                }
+                if let Some(idx) = switch_to {
+                    self.doc.active_page_index = idx;
+                    self.selected_ids.clear();
+                    self.canvas.zoom_to_page(&self.doc);
+                }
+                if ui.small_button("+").on_hover_text("Add Page").clicked() {
+                    let prev = self.doc.clone();
+                    let next_num = self.doc.pages.len() + 1;
+                    self.doc.pages.push(Page::new_a4(format!("Page {}", next_num)));
+                    self.doc.active_page_index = self.doc.pages.len() - 1;
+                    self.selected_ids.clear();
+                    self.history.push_snapshot("Add Page", prev);
+                    self.canvas.zoom_to_page(&self.doc);
+                }
+                ui.separator();
+                // CorelDRAW Document Color Palette (all colors used in active page)
+                ui.label(egui::RichText::new("Doc Palette:").small().weak());
+                let doc_colors = collect_document_colors(&self.doc);
+                if doc_colors.is_empty() {
+                    ui.label(egui::RichText::new("(none)").small().weak());
+                } else {
+                    let mut apply_doc_color: Option<(Color, bool)> = None;
+                    for c in doc_colors.iter().take(24) {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::click());
+                        ui.painter()
+                            .rect_filled(r, 2.0, Color32::from_rgb(c.r, c.g, c.b));
+                        ui.painter().rect_stroke(
+                            r,
+                            2.0,
+                            Stroke::new(0.8_f32, Color32::from_rgb(85, 90, 100)),
+                        );
+                        let resp = resp.on_hover_text(format!(
+                            "{} (Left: Fill | Right: Outline)",
+                            c.to_hex()
+                        ));
+                        if resp.clicked() {
+                            apply_doc_color = Some((*c, false));
+                        } else if resp.secondary_clicked() {
+                            apply_doc_color = Some((*c, true));
+                        }
+                    }
+                    if let Some((col, is_outline)) = apply_doc_color {
+                        self.apply_palette_color(Some(col), is_outline);
+                    }
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(format!(
+                    "({:.1}, {:.1}) mm",
+                    self.canvas.cursor_world_mm.x, self.canvas.cursor_world_mm.y
+                ));
+                ui.separator();
+                if self.selected_ids.len() > 1 {
+                    ui.label(format!("{} objects selected", self.selected_ids.len()));
+                } else if let Some(&id) = self.selected_ids.first() {
+                    if let Some(obj) = self.doc.find_object(id) {
+                        ui.label(format!("Selected: {}", obj.name));
+                    }
+                } else {
+                    ui.label(&self.status_message);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!("Engine: {}", self.canvas.renderer.backend_name()))
+                            .small()
+                            .weak(),
+                    );
+                    if self.canvas.viewport.wireframe {
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new("WIREFRAME")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(250, 200, 70)),
+                        );
+                    }
+                });
+            });
+        });
+    }
+    fn draw_find_replace_color_dialog(&mut self, ctx: &egui::Context) {
+        if !self.find_replace_color.open {
+            return;
+        }
+        let mut open = true;
+        let mut do_replace = false;
+        let doc_colors = collect_document_colors(&self.doc);
+
+        egui::Window::new("Find & Replace Color")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Colors in Document (click to pick Find):").small().weak());
+                ui.horizontal_wrapped(|ui| {
+                    if doc_colors.is_empty() {
+                        ui.label(egui::RichText::new("(No colors on active page)").weak().small());
+                    } else {
+                        for c in &doc_colors {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            ui.painter().rect_filled(r, 3.0, Color32::from_rgb(c.r, c.g, c.b));
+                            let selected = self.find_replace_color.from_color == [c.r, c.g, c.b];
+                            let stroke = if selected {
+                                Stroke::new(2.0_f32, Color32::from_rgb(76, 175, 80))
+                            } else {
+                                Stroke::new(1.0_f32, Color32::from_rgb(90, 94, 104))
+                            };
+                            ui.painter().rect_stroke(r, 3.0, stroke);
+                            if resp.on_hover_text(c.to_hex()).clicked() {
+                                self.find_replace_color.from_color = [c.r, c.g, c.b];
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label("Find Color:");
+                    ui.color_edit_button_srgb(&mut self.find_replace_color.from_color);
+                    ui.add_space(12.0);
+                    ui.label("Replace With:");
+                    ui.color_edit_button_srgb(&mut self.find_replace_color.to_color);
+                });
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.find_replace_color.replace_fills, "Replace Fills");
+                    ui.checkbox(
+                        &mut self.find_replace_color.replace_outlines,
+                        "Replace Outlines",
+                    );
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Replace All").clicked() {
+                        do_replace = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.find_replace_color.open = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.find_replace_color.open = false;
+        }
+        if do_replace {
+            let from = Color::rgb(
+                self.find_replace_color.from_color[0],
+                self.find_replace_color.from_color[1],
+                self.find_replace_color.from_color[2],
+            );
+            let to = Color::rgb(
+                self.find_replace_color.to_color[0],
+                self.find_replace_color.to_color[1],
+                self.find_replace_color.to_color[2],
+            );
+            let prev = self.doc.clone();
+            let count = replace_document_color(
+                &mut self.doc,
+                from,
+                to,
+                self.find_replace_color.replace_fills,
+                self.find_replace_color.replace_outlines,
+            );
+            if count > 0 {
+                self.history.push_snapshot("Find & Replace Color", prev);
+                self.status_message = format!("Replaced color in {} property/object(s)", count);
+            } else {
+                self.status_message = "No matching color found".to_string();
+            }
+        }
+    }
+
+    fn open_outline_pen_dialog(&mut self) {
+        if let Some(&id) = self.selected_ids.last() {
+            if let Some(obj) = self.doc.find_object(id) {
+                if let Some(ref st) = obj.style.stroke {
+                    self.outline_pen.color = [st.color.r, st.color.g, st.color.b];
+                    self.outline_pen.width_mm = st.width_mm;
+                    self.outline_pen.dash_preset = if st.dash_pattern.is_empty() {
+                        0
+                    } else if st.dash_pattern.len() == 4 {
+                        4
+                    } else if st.dash_pattern[0] < 1.0 {
+                        3
+                    } else if st.dash_pattern[0] > 6.0 {
+                        2
+                    } else {
+                        1
+                    };
+                    self.outline_pen.cap = st.cap;
+                    self.outline_pen.join = st.join;
+                    self.outline_pen.behind_fill = st.behind_fill;
+                    self.outline_pen.scale_with_object = st.scale_with_object;
+                    self.outline_pen.start_arrow = st.start_arrow;
+                    self.outline_pen.end_arrow = st.end_arrow;
+                }
+            }
+        }
+        self.outline_pen.open = true;
+    }
+
+    fn draw_outline_pen_dialog(&mut self, ctx: &egui::Context) {
+        if !self.outline_pen.open {
+            return;
+        }
+        let mut open = true;
+        let mut apply = false;
+        let mut remove = false;
+        let all_arrows = [
+            ArrowheadStyle::None,
+            ArrowheadStyle::Triangle,
+            ArrowheadStyle::OpenV,
+            ArrowheadStyle::Diamond,
+            ArrowheadStyle::Circle,
+        ];
+
+        egui::Window::new("Outline Pen (F12)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Color:");
+                    ui.color_edit_button_srgb(&mut self.outline_pen.color);
+                    ui.add_space(12.0);
+                    ui.label("Width:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.outline_pen.width_mm)
+                            .speed(0.1)
+                            .range(0.05..=50.0)
+                            .suffix(" mm"),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Style:");
+                    ui.selectable_value(&mut self.outline_pen.dash_preset, 0, "Solid");
+                    ui.selectable_value(&mut self.outline_pen.dash_preset, 1, "Dashed");
+                    ui.selectable_value(&mut self.outline_pen.dash_preset, 2, "Long");
+                    ui.selectable_value(&mut self.outline_pen.dash_preset, 3, "Dotted");
+                    ui.selectable_value(&mut self.outline_pen.dash_preset, 4, "Dash-Dot");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Corners (Join):");
+                    ui.selectable_value(&mut self.outline_pen.join, LineJoin::Miter, "Miter");
+                    ui.selectable_value(&mut self.outline_pen.join, LineJoin::Round, "Round");
+                    ui.selectable_value(&mut self.outline_pen.join, LineJoin::Bevel, "Bevel");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Line Caps:");
+                    ui.selectable_value(&mut self.outline_pen.cap, LineCap::Butt, "Butt");
+                    ui.selectable_value(&mut self.outline_pen.cap, LineCap::Round, "Round");
+                    ui.selectable_value(&mut self.outline_pen.cap, LineCap::Square, "Square");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Start Arrow:");
+                    egui::ComboBox::from_id_salt("f12_start_arrow")
+                        .width(85.0)
+                        .selected_text(self.outline_pen.start_arrow.label())
+                        .show_ui(ui, |ui| {
+                            for a in all_arrows {
+                                ui.selectable_value(&mut self.outline_pen.start_arrow, a, a.label());
+                            }
+                        });
+                    ui.label("End Arrow:");
+                    egui::ComboBox::from_id_salt("f12_end_arrow")
+                        .width(85.0)
+                        .selected_text(self.outline_pen.end_arrow.label())
+                        .show_ui(ui, |ui| {
+                            for a in all_arrows {
+                                ui.selectable_value(&mut self.outline_pen.end_arrow, a, a.label());
+                            }
+                        });
+                });
+                ui.separator();
+                ui.checkbox(
+                    &mut self.outline_pen.behind_fill,
+                    "Behind Fill (outline renders underneath fill — ideal for bold text)",
+                );
+                ui.checkbox(
+                    &mut self.outline_pen.scale_with_object,
+                    "Scale with Object (outline width scales when resizing)",
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(!self.selected_ids.is_empty(), egui::Button::new("OK / Apply"))
+                        .clicked()
+                    {
+                        apply = true;
+                    }
+                    if ui
+                        .add_enabled(!self.selected_ids.is_empty(), egui::Button::new("No Outline"))
+                        .clicked()
+                    {
+                        remove = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.outline_pen.open = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.outline_pen.open = false;
+        }
+        if apply && !self.selected_ids.is_empty() {
+            let dash_pattern = match self.outline_pen.dash_preset {
+                1 => vec![4.0, 2.5],
+                2 => vec![8.0, 3.0],
+                3 => vec![0.4, 2.0],
+                4 => vec![6.0, 2.0, 0.8, 2.0],
+                _ => Vec::new(),
+            };
+            let stroke = StrokeStyle {
+                color: Color::rgb(
+                    self.outline_pen.color[0],
+                    self.outline_pen.color[1],
+                    self.outline_pen.color[2],
+                ),
+                width_mm: self.outline_pen.width_mm,
+                dash_pattern,
+                cap: self.outline_pen.cap,
+                join: self.outline_pen.join,
+                behind_fill: self.outline_pen.behind_fill,
+                scale_with_object: self.outline_pen.scale_with_object,
+                start_arrow: self.outline_pen.start_arrow,
+                end_arrow: self.outline_pen.end_arrow,
+            };
+            let prev = self.doc.clone();
+            for &id in &self.selected_ids {
+                if let Some(obj) = self.doc.find_object_mut(id) {
+                    obj.style.stroke = Some(stroke.clone());
+                }
+            }
+            self.history.push_snapshot("Outline Pen (F12)", prev);
+            self.outline_pen.open = false;
+            self.status_message = "Applied Outline Pen settings".to_string();
+        } else if remove && !self.selected_ids.is_empty() {
+            let prev = self.doc.clone();
+            for &id in &self.selected_ids {
+                if let Some(obj) = self.doc.find_object_mut(id) {
+                    obj.style.stroke = None;
+                }
+            }
+            self.history.push_snapshot("Remove Outline", prev);
+            self.outline_pen.open = false;
+            self.status_message = "Removed Outline".to_string();
+        }
+    }
+}
+
+impl eframe::App for VectorDekorinApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.initialized_theme {
+            apply_corel_modern_dark(ctx);
+            self.initialized_theme = true;
+        }
+
+        self.maybe_autosave();
+
+        let modal_open = self.print_dialog.open
+            || self.export_dialog.open
+            || self.show_recovery_prompt
+            || self.welcome_screen.open
+            || self.find_replace_color.open
+            || self.outline_pen.open;
+        if !modal_open {
+            self.handle_shortcuts(ctx);
+        }
+        self.draw_menu_and_toolbars(ctx);
+        self.draw_toolbox(ctx);
+        self.draw_color_palette(ctx);
+        self.draw_dockers(ctx);
+        self.draw_bottom_bars(ctx);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none())
+            .show(ctx, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
+                self.canvas.show(
+                    ui,
+                    &mut self.doc,
+                    &mut self.history,
+                    &mut self.selected_ids,
+                    &mut self.active_tool,
+                    &self.font_engine,
+                );
+            });
+
+        // Draw modals & canvas context menu AFTER CentralPanel so they always receive clicks cleanly on top
+        self.draw_context_menu(ctx);
+        self.draw_export_dialog(ctx);
+        self.draw_recovery_dialog(ctx);
+        self.draw_find_replace_color_dialog(ctx);
+        self.draw_outline_pen_dialog(ctx);
+        match self
+            .welcome_screen
+            .show(ctx, &self.recent_files, autosave_path().exists())
+        {
+            WelcomeAction::None => {}
+            WelcomeAction::CreateNew {
+                name,
+                width_mm,
+                height_mm,
+            } => {
+                self.new_document_with_size(name, width_mm, height_mm);
+            }
+            WelcomeAction::OpenDialog => {
+                self.open_document();
+            }
+            WelcomeAction::OpenRecent(path) => {
+                self.open_path(path);
+            }
+            WelcomeAction::ImportAsset => {
+                self.import_asset();
+            }
+            WelcomeAction::RecoverAutosave => {
+                self.recover_autosave();
+            }
+            WelcomeAction::DiscardAutosave => {
+                let _ = std::fs::remove_file(autosave_path());
+            }
+        }
+        self.print_dialog
+            .show(ctx, &self.doc, &self.font_engine, &mut self.status_message);
+    }
+}

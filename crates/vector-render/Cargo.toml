@@ -1,0 +1,12 @@
+[package]
+name = "vector-render"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vector-core = { path = "../vector-core" }
+kurbo.workspace = true
+tiny-skia.workspace = true
+vello.workspace = true
+pollster.workspace = true
+image.workspace = true

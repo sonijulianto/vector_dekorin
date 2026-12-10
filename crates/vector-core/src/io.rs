@@ -1,0 +1,817 @@
+use std::fmt::Write as _;
+use std::path::Path;
+use std::process::Command;
+
+use kurbo::{Affine, BezPath, PathEl, Point, Shape};
+use pdf_writer::{Content, Pdf, Rect as PdfRect, Ref};
+use usvg::tiny_skia_path::PathSegment;
+use vtracer::{ColorImage as VTracerImage, Config as VTracerConfig, Preset};
+
+use crate::color::Color;
+use crate::document::Document;
+use crate::effects::build_live_contour_objects;
+use crate::path::VectorPath;
+use crate::shape::{
+    build_stroke_arrowheads, ArrowheadStyle, BitmapData, ContourDirection, FillStyle, FountainKind,
+    LineCap, LineJoin, ShapeKind, StrokeStyle, VectorObject,
+};
+use crate::text::FontEngine;
+
+const PX_TO_MM: f64 = 25.4 / 96.0;
+const MM_TO_PT: f32 = 72.0 / 25.4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TraceMode {
+    Color,
+    BlackAndWhite,
+}
+
+/// Imports an image (PNG/JPG/WebP) into a centered `ShapeKind::Bitmap` object.
+pub fn import_bitmap(bytes: &[u8], name: &str, center_x_mm: f64, center_y_mm: f64) -> Result<VectorObject, String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("Image decode error: {}", e))?;
+    let rgba = img.to_rgba8();
+    let (w_px, h_px) = rgba.dimensions();
+    let w_mm = (w_px as f64 * PX_TO_MM).max(5.0);
+    let h_mm = (h_px as f64 * PX_TO_MM).max(5.0);
+
+    let mut obj = VectorObject::new(
+        name,
+        ShapeKind::Bitmap(BitmapData {
+            width_px: w_px,
+            height_px: h_px,
+            width_mm: w_mm,
+            height_mm: h_mm,
+            rgba: rgba.into_raw(),
+        }),
+        center_x_mm,
+        center_y_mm,
+    );
+    obj.style.stroke = None;
+    Ok(obj)
+}
+
+/// Imports an SVG file into a `Group` of `Path` objects (in mm).
+pub fn import_svg(svg_bytes: &[u8], name: &str, center_x_mm: f64, center_y_mm: f64) -> Result<VectorObject, String> {
+    let tree = usvg::Tree::from_data(svg_bytes, &usvg::Options::default(), &usvg::Resolvers::default())
+        .map_err(|e| format!("SVG parse error: {}", e))?;
+
+    let mut objects = Vec::new();
+    collect_usvg_group(tree.root(), &mut objects);
+
+    if objects.is_empty() {
+        return Err("No vector paths found in SVG".to_string());
+    }
+
+    // Center the imported group around (center_x_mm, center_y_mm)
+    let mut union: Option<kurbo::Rect> = None;
+    for obj in &objects {
+        let b = obj.world_bounds();
+        union = Some(match union {
+            Some(u) => u.union(b),
+            None => b,
+        });
+    }
+    if let Some(u) = union {
+        let ucx = (u.x0 + u.x1) / 2.0;
+        let ucy = (u.y0 + u.y1) / 2.0;
+        for obj in &mut objects {
+            obj.translate(-ucx, -ucy);
+        }
+    }
+
+    let mut group = VectorObject::new(name, ShapeKind::Group(objects), center_x_mm, center_y_mm);
+    group.style.stroke = None;
+    Ok(group)
+}
+
+/// Imports a CorelDRAW `.cdr` file by converting it to SVG via `cdr2xhtml` (libcdr),
+/// `inkscape`, or `soffice` (LibreOffice) in the background, then parsing with `import_svg`.
+pub fn import_cdr(
+    path: &Path,
+    name: &str,
+    center_x_mm: f64,
+    center_y_mm: f64,
+) -> Result<VectorObject, String> {
+    let svg_bytes = convert_cdr_to_svg(path)?;
+    import_svg(&svg_bytes, name, center_x_mm, center_y_mm)
+}
+
+fn find_executable(candidates: &[&str]) -> Option<String> {
+    for &c in candidates {
+        let p = Path::new(c);
+        if p.is_absolute() {
+            if p.exists() {
+                return Some(c.to_string());
+            }
+        } else if Command::new(c)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return Some(c.to_string());
+        }
+    }
+    None
+}
+
+fn extract_svg_from_xhtml(xhtml: &str) -> Option<String> {
+    let start = xhtml.find("<svg")?;
+    let end_tag = "</svg>";
+    let end = xhtml[start..].find(end_tag)?;
+    let mut svg = xhtml[start..start + end + end_tag.len()].to_string();
+    if !svg.contains("xmlns=") {
+        svg = svg.replacen("<svg", r#"<svg xmlns="http://www.w3.org/2000/svg""#, 1);
+    }
+    Some(svg)
+}
+
+fn convert_cdr_to_svg(path: &Path) -> Result<Vec<u8>, String> {
+    // 1. Try `cdr2xhtml` (from `libcdr`, fast & lightweight)
+    let cdr2xhtml_bins = [
+        "/opt/homebrew/bin/cdr2xhtml",
+        "/usr/local/bin/cdr2xhtml",
+        "cdr2xhtml",
+    ];
+    for bin in cdr2xhtml_bins {
+        let exists = if Path::new(bin).is_absolute() {
+            Path::new(bin).exists()
+        } else {
+            Command::new("which")
+                .arg(bin)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        if exists {
+            let out = Command::new(bin)
+                .arg(path)
+                .output()
+                .map_err(|e| format!("Failed to run {}: {}", bin, e))?;
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                if let Some(svg) = extract_svg_from_xhtml(&text) {
+                    return Ok(svg.into_bytes());
+                }
+            }
+        }
+    }
+
+    // 2. Try Inkscape CLI (`inkscape input.cdr --export-type=svg --export-filename=...`)
+    let inkscape_bins = [
+        "/Applications/Inkscape.app/Contents/MacOS/inkscape",
+        "/opt/homebrew/bin/inkscape",
+        "/usr/local/bin/inkscape",
+        "C:\\Program Files\\Inkscape\\bin\\inkscape.exe",
+        "inkscape",
+    ];
+    if let Some(bin) = find_executable(&inkscape_bins) {
+        let tmp_svg = std::env::temp_dir().join("vector_dekorin_cdr_import.svg");
+        let _ = std::fs::remove_file(&tmp_svg);
+        let status = Command::new(&bin)
+            .arg(path)
+            .arg("--export-type=svg")
+            .arg(format!("--export-filename={}", tmp_svg.display()))
+            .status()
+            .map_err(|e| format!("Failed to run Inkscape: {}", e))?;
+        if status.success() && tmp_svg.exists() {
+            let bytes = std::fs::read(&tmp_svg).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(&tmp_svg);
+            return Ok(bytes);
+        }
+    }
+
+    // 3. Try LibreOffice (`soffice --headless --convert-to svg`)
+    let soffice_bins = [
+        "/Applications/LibreOffice.app/Contents/MacOS/soffice",
+        "/opt/homebrew/bin/soffice",
+        "C:\\Program Files\\LibreOffice\\program\\soffice.exe",
+        "soffice",
+    ];
+    if let Some(bin) = find_executable(&soffice_bins) {
+        let tmp_dir = std::env::temp_dir().join("vector_dekorin_cdr_lo");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let status = Command::new(&bin)
+            .args(["--headless", "--convert-to", "svg", "--outdir"])
+            .arg(&tmp_dir)
+            .arg(path)
+            .status()
+            .map_err(|e| format!("Failed to run LibreOffice: {}", e))?;
+        if status.success() {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("converted");
+            let out_svg = tmp_dir.join(format!("{}.svg", stem));
+            if out_svg.exists() {
+                let bytes = std::fs::read(&out_svg).map_err(|e| e.to_string())?;
+                let _ = std::fs::remove_file(&out_svg);
+                return Ok(bytes);
+            }
+        }
+    }
+
+    Err(
+        "No CDR converter found. Install libcdr (`brew install libcdr`) or Inkscape to import .cdr files."
+            .to_string(),
+    )
+}
+
+fn collect_usvg_group(group: &usvg::Group, out: &mut Vec<VectorObject>) {
+    for child in group.children() {
+        match child {
+            usvg::Node::Group(g) => collect_usvg_group(g, out),
+            usvg::Node::Path(p) => {
+                let ts = p.abs_transform();
+                let mut bez = BezPath::new();
+                for seg in p.data().segments() {
+                    let map_pt = |pt: usvg::tiny_skia_path::Point| -> Point {
+                        let x = (ts.sx as f64 * pt.x as f64 + ts.kx as f64 * pt.y as f64 + ts.tx as f64) * PX_TO_MM;
+                        let y = (ts.ky as f64 * pt.x as f64 + ts.sy as f64 * pt.y as f64 + ts.ty as f64) * PX_TO_MM;
+                        Point::new(x, y)
+                    };
+                    match seg {
+                        PathSegment::MoveTo(pt) => bez.move_to(map_pt(pt)),
+                        PathSegment::LineTo(pt) => bez.line_to(map_pt(pt)),
+                        PathSegment::QuadTo(c, pt) => bez.quad_to(map_pt(c), map_pt(pt)),
+                        PathSegment::CubicTo(c1, c2, pt) => {
+                            bez.curve_to(map_pt(c1), map_pt(c2), map_pt(pt))
+                        }
+                        PathSegment::Close => bez.close_path(),
+                    }
+                }
+                let bbox = bez.bounding_box();
+                let cx = (bbox.x0 + bbox.x1) / 2.0;
+                let cy = (bbox.y0 + bbox.y1) / 2.0;
+                bez.apply_affine(Affine::translate((-cx, -cy)));
+                let vp = VectorPath::from_kurbo(&bez);
+                if vp.subpaths.is_empty() {
+                    continue;
+                }
+
+                let mut obj = VectorObject::new("SVG Path", ShapeKind::Path(vp), cx, cy);
+                obj.style.fill = p.fill().and_then(|f| match f.paint() {
+                    usvg::Paint::Color(c) => Some(FillStyle::Solid(Color::rgba(
+                        c.red,
+                        c.green,
+                        c.blue,
+                        (f.opacity().get() * 255.0).round() as u8,
+                    ))),
+                    _ => None,
+                });
+                obj.style.stroke = p.stroke().and_then(|s| match s.paint() {
+                    usvg::Paint::Color(c) => {
+                        let dash_pattern = s
+                            .dasharray()
+                            .map(|arr| arr.iter().map(|&v| v as f64 * PX_TO_MM).collect())
+                            .unwrap_or_default();
+                        let cap = match s.linecap() {
+                            usvg::LineCap::Butt => LineCap::Butt,
+                            usvg::LineCap::Round => LineCap::Round,
+                            usvg::LineCap::Square => LineCap::Square,
+                        };
+                        let join = match s.linejoin() {
+                            usvg::LineJoin::Miter | usvg::LineJoin::MiterClip => LineJoin::Miter,
+                            usvg::LineJoin::Round => LineJoin::Round,
+                            usvg::LineJoin::Bevel => LineJoin::Bevel,
+                        };
+                        Some(StrokeStyle {
+                            color: Color::rgba(
+                                c.red,
+                                c.green,
+                                c.blue,
+                                (s.opacity().get() * 255.0).round() as u8,
+                            ),
+                            width_mm: (s.width().get() as f64 * PX_TO_MM).max(0.1),
+                            dash_pattern,
+                            cap,
+                            join,
+                            behind_fill: false,
+                            scale_with_object: false,
+                            start_arrow: ArrowheadStyle::None,
+                            end_arrow: ArrowheadStyle::None,
+                        })
+                    }
+                    _ => None,
+                });
+                out.push(obj);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// PowerTRACE: converts a `BitmapData` object into a vectorized `Group` of `Path`s using `vtracer`.
+pub fn trace_bitmap_object(
+    bitmap_obj: &VectorObject,
+    mode: TraceMode,
+) -> Result<VectorObject, String> {
+    let ShapeKind::Bitmap(ref bd) = bitmap_obj.shape else {
+        return Err("Selected object is not a Bitmap".to_string());
+    };
+    let img = VTracerImage {
+        pixels: bd.rgba.clone(),
+        width: bd.width_px as usize,
+        height: bd.height_px as usize,
+    };
+    let preset = match mode {
+        TraceMode::Color => Preset::Poster,
+        TraceMode::BlackAndWhite => Preset::Bw,
+    };
+    let pipeline = VTracerConfig::from_preset(preset)
+        .build()
+        .map_err(|e| format!("vtracer config error: {}", e))?;
+    let svg = pipeline
+        .to_svg(&img)
+        .map_err(|e| format!("vtracer trace error: {}", e))?;
+
+    let mut traced = import_svg(
+        svg.as_bytes(),
+        &format!("{} (Traced)", bitmap_obj.name),
+        0.0,
+        0.0,
+    )?;
+
+    // Scale traced group to match bitmap's physical mm dimensions and apply bitmap's affine
+    let b = traced.world_bounds();
+    let sx = if b.width() > 0.01 {
+        bd.width_mm / b.width()
+    } else {
+        1.0
+    };
+    let sy = if b.height() > 0.01 {
+        bd.height_mm / b.height()
+    } else {
+        1.0
+    };
+    let next_aff = bitmap_obj.affine() * Affine::scale_non_uniform(sx, sy);
+    traced.set_affine(next_aff);
+    Ok(traced)
+}
+
+/// Exports the active page of `doc` to an SVG string (in mm).
+pub fn export_svg(doc: &Document, fonts: &FontEngine) -> String {
+    let page = doc.active_page();
+    let mut out = String::new();
+    let mut defs = String::new();
+    let mut body = String::new();
+    let mut grad_idx = 0usize;
+
+    for obj in doc.all_objects_iter() {
+        write_svg_object(obj, Affine::IDENTITY, fonts, &mut defs, &mut body, &mut grad_idx);
+    }
+
+    let _ = writeln!(
+        out,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{:.2}mm" height="{:.2}mm" viewBox="0 0 {:.2} {:.2}">"#,
+        page.width_mm, page.height_mm, page.width_mm, page.height_mm
+    );
+    if !defs.is_empty() {
+        let _ = writeln!(out, "  <defs>\n{}  </defs>", defs);
+    }
+    out.push_str(&body);
+    out.push_str("</svg>\n");
+    out
+}
+
+fn write_svg_object(
+    obj: &VectorObject,
+    parent_aff: Affine,
+    fonts: &FontEngine,
+    defs: &mut String,
+    body: &mut String,
+    grad_idx: &mut usize,
+) {
+    if !obj.visible {
+        return;
+    }
+    let aff = parent_aff * obj.affine();
+
+    if let ShapeKind::Group(children) = &obj.shape {
+        let _ = writeln!(body, "  <g>");
+        for c in children {
+            write_svg_object(c, aff, fonts, defs, body, grad_idx);
+        }
+        let _ = writeln!(body, "  </g>");
+        return;
+    }
+
+    let live_contours = if obj.contour.is_some() {
+        build_live_contour_objects(obj, fonts)
+    } else {
+        Vec::new()
+    };
+    if let Some(ref ce) = obj.contour {
+        if ce.direction == ContourDirection::Outside {
+            for c_obj in &live_contours {
+                write_svg_object(c_obj, parent_aff, fonts, defs, body, grad_idx);
+            }
+        }
+    }
+
+    let mut path = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        _ => obj.shape.to_local_path(),
+    };
+    path.apply_affine(aff);
+
+    let d = bez_to_svg_d(&path);
+    if d.is_empty() {
+        return;
+    }
+
+    let fill_attr = match &obj.style.fill {
+        None => "none".to_string(),
+        Some(FillStyle::Solid(c)) => c.to_hex(),
+        Some(FillStyle::Fountain(ff)) => {
+            let gid = format!("grad_{}", *grad_idx);
+            *grad_idx += 1;
+            let mut stops_xml = String::new();
+            for st in ff.effective_stops() {
+                let _ = write!(
+                    stops_xml,
+                    r#"<stop offset="{:.1}%" stop-color="{}"/>"#,
+                    st.offset * 100.0,
+                    st.color.to_hex()
+                );
+            }
+            match ff.kind {
+                FountainKind::Linear => {
+                    let _ = writeln!(
+                        defs,
+                        r#"    <linearGradient id="{}" gradientTransform="rotate({:.1})">{}</linearGradient>"#,
+                        gid, ff.angle_deg, stops_xml
+                    );
+                }
+                FountainKind::Radial => {
+                    let _ = writeln!(
+                        defs,
+                        r#"    <radialGradient id="{}">{}</radialGradient>"#,
+                        gid, stops_xml
+                    );
+                }
+            }
+            format!("url(#{})", gid)
+        }
+    };
+
+    let (stroke_attr, stroke_w, extra_stroke_attrs) = match &obj.style.stroke {
+        Some(st) if st.width_mm > 0.0 => {
+            let mut extra = String::new();
+            let cap_str = match st.cap {
+                LineCap::Butt => "butt",
+                LineCap::Round => "round",
+                LineCap::Square => "square",
+            };
+            let join_str = match st.join {
+                LineJoin::Miter => "miter",
+                LineJoin::Round => "round",
+                LineJoin::Bevel => "bevel",
+            };
+            let _ = write!(
+                extra,
+                r#" stroke-linecap="{}" stroke-linejoin="{}""#,
+                cap_str, join_str
+            );
+            if st.behind_fill {
+                extra.push_str(r#" paint-order="stroke fill""#);
+            }
+            if !st.dash_pattern.is_empty() {
+                let list: Vec<String> = st.dash_pattern.iter().map(|v| format!("{:.2}", v)).collect();
+                let _ = write!(extra, r#" stroke-dasharray="{}""#, list.join(","));
+            }
+            (st.color.to_hex(), st.width_mm, extra)
+        }
+        _ => ("none".to_string(), 0.0, String::new()),
+    };
+
+    let _ = writeln!(
+        body,
+        r#"  <path d="{}" fill="{}" fill-rule="evenodd" stroke="{}" stroke-width="{:.3}"{} opacity="{:.2}" />"#,
+        d, fill_attr, stroke_attr, stroke_w, extra_stroke_attrs, obj.style.opacity
+    );
+
+    if let Some(st) = obj.style.stroke.as_ref().filter(|s| s.width_mm > 0.0) {
+        if let Some(ah) = build_stroke_arrowheads(&path, st, st.width_mm) {
+            let ah_d = bez_to_svg_d(&ah);
+            if !ah_d.is_empty() {
+                let _ = writeln!(
+                    body,
+                    r#"  <path d="{}" fill="{}" opacity="{:.2}" />"#,
+                    ah_d,
+                    st.color.to_hex(),
+                    obj.style.opacity
+                );
+            }
+        }
+    }
+
+    if let Some(ref ce) = obj.contour {
+        if ce.direction == ContourDirection::Inside {
+            for c_obj in &live_contours {
+                write_svg_object(c_obj, parent_aff, fonts, defs, body, grad_idx);
+            }
+        }
+    }
+}
+
+fn bez_to_svg_d(bez: &BezPath) -> String {
+    let mut s = String::new();
+    for el in bez.elements() {
+        match *el {
+            PathEl::MoveTo(p) => {
+                let _ = write!(s, "M {:.3} {:.3} ", p.x, p.y);
+            }
+            PathEl::LineTo(p) => {
+                let _ = write!(s, "L {:.3} {:.3} ", p.x, p.y);
+            }
+            PathEl::QuadTo(c, p) => {
+                let _ = write!(s, "Q {:.3} {:.3} {:.3} {:.3} ", c.x, c.y, p.x, p.y);
+            }
+            PathEl::CurveTo(c1, c2, p) => {
+                let _ = write!(
+                    s,
+                    "C {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} ",
+                    c1.x, c1.y, c2.x, c2.y, p.x, p.y
+                );
+            }
+            PathEl::ClosePath => {
+                s.push_str("Z ");
+            }
+        }
+    }
+    s
+}
+
+/// Exports the active page of `doc` to a print-ready PDF (`DeviceCMYK` or `DeviceRGB`).
+pub fn export_pdf(doc: &Document, fonts: &FontEngine, use_cmyk: bool) -> Vec<u8> {
+    export_pdf_with_options(doc, fonts, use_cmyk, 0.0, false)
+}
+
+/// Exports the active page to a print-ready PDF with optional Bleed (mm) and Trim/Crop Marks.
+pub fn export_pdf_with_options(
+    doc: &Document,
+    fonts: &FontEngine,
+    use_cmyk: bool,
+    bleed_mm: f64,
+    crop_marks: bool,
+) -> Vec<u8> {
+    let page = doc.active_page();
+    let bleed = bleed_mm.max(0.0);
+    let margin = if crop_marks { bleed + 6.0 } else { bleed };
+    let media_w_mm = page.width_mm + margin * 2.0;
+    let media_h_mm = page.height_mm + margin * 2.0;
+    let w_pt = media_w_mm as f32 * MM_TO_PT;
+    let h_pt = media_h_mm as f32 * MM_TO_PT;
+
+    let mut pdf = Pdf::new();
+    let catalog_id = Ref::new(1);
+    let page_tree_id = Ref::new(2);
+    let page_id = Ref::new(3);
+    let content_id = Ref::new(4);
+
+    pdf.catalog(catalog_id).pages(page_tree_id);
+    pdf.pages(page_tree_id).kids([page_id]).count(1);
+    pdf.page(page_id)
+        .parent(page_tree_id)
+        .media_box(PdfRect::new(0.0, 0.0, w_pt, h_pt))
+        .contents(content_id);
+
+    let shift = Affine::translate((margin, margin));
+    let mut content = Content::new();
+
+    // Clip artwork to the bleed box (trim box expanded by bleed_mm)
+    if margin > 0.0 {
+        content.save_state();
+        let bx = (margin - bleed) as f32 * MM_TO_PT;
+        let by = (margin - bleed) as f32 * MM_TO_PT;
+        let bw = (page.width_mm + bleed * 2.0) as f32 * MM_TO_PT;
+        let bh = (page.height_mm + bleed * 2.0) as f32 * MM_TO_PT;
+        content.rect(bx, by, bw, bh);
+        content.clip_nonzero();
+        content.end_path();
+    }
+
+    for obj in doc.all_objects_iter() {
+        write_pdf_object(obj, shift, media_h_mm, fonts, use_cmyk, &mut content);
+    }
+
+    if margin > 0.0 {
+        content.restore_state();
+    }
+
+    if crop_marks {
+        // Draw 4mm trim marks at the 4 corners of the trim box, offset 2mm outward
+        let mark_len = 4.0_f32 * MM_TO_PT;
+        let gap = (bleed.max(1.5) as f32) * MM_TO_PT;
+        let x0 = margin as f32 * MM_TO_PT;
+        let x1 = (margin + page.width_mm) as f32 * MM_TO_PT;
+        let y0 = margin as f32 * MM_TO_PT;
+        let y1 = (margin + page.height_mm) as f32 * MM_TO_PT;
+
+        content.save_state();
+        content.set_line_width(0.35);
+        content.set_dash_pattern([], 0.0);
+        if use_cmyk {
+            content.set_stroke_cmyk(1.0, 1.0, 1.0, 1.0); // Registration black
+        } else {
+            content.set_stroke_rgb(0.0, 0.0, 0.0);
+        }
+        // Bottom-left
+        content.move_to(x0 - gap - mark_len, y0);
+        content.line_to(x0 - gap, y0);
+        content.move_to(x0, y0 - gap - mark_len);
+        content.line_to(x0, y0 - gap);
+        // Bottom-right
+        content.move_to(x1 + gap, y0);
+        content.line_to(x1 + gap + mark_len, y0);
+        content.move_to(x1, y0 - gap - mark_len);
+        content.line_to(x1, y0 - gap);
+        // Top-left
+        content.move_to(x0 - gap - mark_len, y1);
+        content.line_to(x0 - gap, y1);
+        content.move_to(x0, y1 + gap);
+        content.line_to(x0, y1 + gap + mark_len);
+        // Top-right
+        content.move_to(x1 + gap, y1);
+        content.line_to(x1 + gap + mark_len, y1);
+        content.move_to(x1, y1 + gap);
+        content.line_to(x1, y1 + gap + mark_len);
+        content.stroke();
+        content.restore_state();
+    }
+
+    pdf.stream(content_id, &content.finish());
+    pdf.finish()
+}
+
+pub(crate) fn write_pdf_object(
+    obj: &VectorObject,
+    parent_aff: Affine,
+    page_h_mm: f64,
+    fonts: &FontEngine,
+    use_cmyk: bool,
+    content: &mut Content,
+) {
+    if !obj.visible {
+        return;
+    }
+    let aff = parent_aff * obj.affine();
+    if let ShapeKind::Group(children) = &obj.shape {
+        for c in children {
+            write_pdf_object(c, aff, page_h_mm, fonts, use_cmyk, content);
+        }
+        return;
+    }
+
+    let live_contours = if obj.contour.is_some() {
+        build_live_contour_objects(obj, fonts)
+    } else {
+        Vec::new()
+    };
+    if let Some(ref ce) = obj.contour {
+        if ce.direction == ContourDirection::Outside {
+            for c_obj in &live_contours {
+                write_pdf_object(c_obj, parent_aff, page_h_mm, fonts, use_cmyk, content);
+            }
+        }
+    }
+
+    let mut path = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        _ => obj.shape.to_local_path(),
+    };
+    path.apply_affine(aff);
+
+    let fill_color = obj.style.fill.as_ref().map(|f| match f {
+        FillStyle::Solid(c) => *c,
+        FillStyle::Fountain(ff) => ff.start_color,
+    });
+    let stroke_style = obj.style.stroke.as_ref().filter(|s| s.width_mm > 0.0);
+
+    if fill_color.is_none() && stroke_style.is_none() {
+        return;
+    }
+
+    if let Some(fc) = fill_color {
+        if use_cmyk {
+            let (c, m, y, k) = fc.to_cmyk();
+            content.set_fill_cmyk(c, m, y, k);
+        } else {
+            content.set_fill_rgb(fc.r as f32 / 255.0, fc.g as f32 / 255.0, fc.b as f32 / 255.0);
+        }
+    }
+
+    if let Some(st) = stroke_style {
+        content.set_line_width(st.width_mm as f32 * MM_TO_PT);
+        let pdf_cap = match st.cap {
+            LineCap::Butt => pdf_writer::types::LineCapStyle::ButtCap,
+            LineCap::Round => pdf_writer::types::LineCapStyle::RoundCap,
+            LineCap::Square => pdf_writer::types::LineCapStyle::ProjectingSquareCap,
+        };
+        content.set_line_cap(pdf_cap);
+        let pdf_join = match st.join {
+            LineJoin::Miter => pdf_writer::types::LineJoinStyle::MiterJoin,
+            LineJoin::Round => pdf_writer::types::LineJoinStyle::RoundJoin,
+            LineJoin::Bevel => pdf_writer::types::LineJoinStyle::BevelJoin,
+        };
+        content.set_line_join(pdf_join);
+        if !st.dash_pattern.is_empty() {
+            let dashes: Vec<f32> = st.dash_pattern.iter().map(|&v| v as f32 * MM_TO_PT).collect();
+            content.set_dash_pattern(dashes, 0.0);
+        } else {
+            content.set_dash_pattern([], 0.0);
+        }
+        if use_cmyk {
+            let (c, m, y, k) = st.color.to_cmyk();
+            content.set_stroke_cmyk(c, m, y, k);
+        } else {
+            content.set_stroke_rgb(
+                st.color.r as f32 / 255.0,
+                st.color.g as f32 / 255.0,
+                st.color.b as f32 / 255.0,
+            );
+        }
+    }
+
+    let to_pdf = |p: Point| -> (f32, f32) {
+        (p.x as f32 * MM_TO_PT, (page_h_mm - p.y) as f32 * MM_TO_PT)
+    };
+
+    let emit_path = |content: &mut Content, p: &BezPath| {
+        for el in p.elements() {
+            match *el {
+                PathEl::MoveTo(pt) => {
+                    let (x, y) = to_pdf(pt);
+                    content.move_to(x, y);
+                }
+                PathEl::LineTo(pt) => {
+                    let (x, y) = to_pdf(pt);
+                    content.line_to(x, y);
+                }
+                PathEl::QuadTo(c, pt) => {
+                    let (cx, cy) = to_pdf(c);
+                    let (px, py) = to_pdf(pt);
+                    content.cubic_to(cx, cy, cx, cy, px, py);
+                }
+                PathEl::CurveTo(c1, c2, pt) => {
+                    let (x1, y1) = to_pdf(c1);
+                    let (x2, y2) = to_pdf(c2);
+                    let (px, py) = to_pdf(pt);
+                    content.cubic_to(x1, y1, x2, y2, px, py);
+                }
+                PathEl::ClosePath => {
+                    content.close_path();
+                }
+            }
+        }
+    };
+
+    let behind = stroke_style.map(|s| s.behind_fill).unwrap_or(false);
+    match (fill_color.is_some(), stroke_style.is_some(), behind) {
+        (true, true, true) => {
+            emit_path(content, &path);
+            content.stroke();
+            emit_path(content, &path);
+            content.fill_even_odd();
+        }
+        (true, true, false) => {
+            emit_path(content, &path);
+            content.fill_even_odd_and_stroke();
+        }
+        (true, false, _) => {
+            emit_path(content, &path);
+            content.fill_even_odd();
+        }
+        (false, true, _) => {
+            emit_path(content, &path);
+            content.stroke();
+        }
+        (false, false, _) => {}
+    }
+
+    if let Some(st) = stroke_style {
+        if let Some(ah) = build_stroke_arrowheads(&path, st, st.width_mm) {
+            if use_cmyk {
+                let (c, m, y, k) = st.color.to_cmyk();
+                content.set_fill_cmyk(c, m, y, k);
+            } else {
+                content.set_fill_rgb(
+                    st.color.r as f32 / 255.0,
+                    st.color.g as f32 / 255.0,
+                    st.color.b as f32 / 255.0,
+                );
+            }
+            emit_path(content, &ah);
+            content.fill_nonzero();
+        }
+    }
+
+    if let Some(ref ce) = obj.contour {
+        if ce.direction == ContourDirection::Inside {
+            for c_obj in &live_contours {
+                write_pdf_object(c_obj, parent_aff, page_h_mm, fonts, use_cmyk, content);
+            }
+        }
+    }
+}

@@ -1,0 +1,804 @@
+use i_overlay::core::fill_rule::FillRule;
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::float::overlay::FloatOverlay;
+use kurbo::{Affine, BezPath, PathEl, Point, Shape};
+
+use crate::color::Color;
+use crate::document::Document;
+use crate::path::{Node, NodeKind, SubPath, VectorPath};
+use crate::shape::{
+    ContourCorner, ContourDirection, ContourEffect, FillStyle, ShapeKind, StrokeStyle, VectorObject,
+};
+use crate::text::FontEngine;
+use uuid::Uuid;
+
+/// Simplifies raw freehand points via Ramer-Douglas-Peucker and fits smooth Bézier handles.
+pub fn simplify_freehand_to_path(pts: &[Point], epsilon_mm: f64) -> Option<(VectorPath, Point)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let simplified = rdp(pts, epsilon_mm.max(0.2));
+    if simplified.len() < 2 {
+        return None;
+    }
+
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in &simplified {
+        min_x = min_x.min(p.x);
+        max_x = max_x.max(p.x);
+        min_y = min_y.min(p.y);
+        max_y = max_y.max(p.y);
+    }
+    let center = Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0);
+    let local: Vec<Point> = simplified
+        .iter()
+        .map(|p| Point::new(p.x - center.x, p.y - center.y))
+        .collect();
+
+    let mut nodes: Vec<Node> = local.iter().map(|p| Node::corner(p.x, p.y)).collect();
+    // Smooth interior points with Catmull-Rom style tangents
+    let tension = 0.25;
+    for i in 1..nodes.len().saturating_sub(1) {
+        let prev = local[i - 1];
+        let next = local[i + 1];
+        let tx = (next.x - prev.x) * tension;
+        let ty = (next.y - prev.y) * tension;
+        nodes[i].kind = NodeKind::Smooth;
+        nodes[i].handle_in = Some([-tx, -ty]);
+        nodes[i].handle_out = Some([tx, ty]);
+    }
+
+    Some((
+        VectorPath {
+            subpaths: vec![SubPath {
+                nodes,
+                closed: false,
+            }],
+        },
+        center,
+    ))
+}
+
+fn rdp(pts: &[Point], eps: f64) -> Vec<Point> {
+    if pts.len() <= 2 {
+        return pts.to_vec();
+    }
+    let a = pts[0];
+    let b = pts[pts.len() - 1];
+    let mut max_dist = 0.0;
+    let mut max_idx = 0;
+    for (i, &p) in pts.iter().enumerate().skip(1).take(pts.len() - 2) {
+        let d = point_line_dist(p, a, b);
+        if d > max_dist {
+            max_dist = d;
+            max_idx = i;
+        }
+    }
+    if max_dist > eps {
+        let mut left = rdp(&pts[..=max_idx], eps);
+        let right = rdp(&pts[max_idx..], eps);
+        left.pop();
+        left.extend(right);
+        left
+    } else {
+        vec![a, b]
+    }
+}
+
+fn point_line_dist(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-9 {
+        return p.distance(a);
+    }
+    let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len2).clamp(0.0, 1.0);
+    let proj = Point::new(a.x + t * dx, a.y + t * dy);
+    p.distance(proj)
+}
+
+/// Generates CorelDRAW-style Contour (offset) curves for `obj`.
+pub fn create_contour(
+    obj: &VectorObject,
+    direction: ContourDirection,
+    steps: usize,
+    offset_mm: f64,
+) -> Vec<VectorObject> {
+    let effect = ContourEffect {
+        direction,
+        corner: ContourCorner::Round,
+        steps,
+        offset_mm,
+        fill_color: Color::WHITE,
+        outline_color: Some(Color::BLACK),
+        outline_width_mm: 0.35,
+    };
+    let fonts = FontEngine::default();
+    build_contour_with_effect(obj, &effect, &fonts)
+}
+
+/// Builds live contour `VectorObject`s from `obj.contour` (works on shapes & live Text!).
+/// For `Outside`, returns outermost-first (draw behind `obj`); for `Inside`, outermost-to-innermost (draw above `obj`).
+pub fn build_live_contour_objects(obj: &VectorObject, fonts: &FontEngine) -> Vec<VectorObject> {
+    let Some(ref effect) = obj.contour else {
+        return Vec::new();
+    };
+    build_contour_with_effect(obj, effect, fonts)
+}
+
+pub fn build_contour_with_effect(
+    obj: &VectorObject,
+    effect: &ContourEffect,
+    fonts: &FontEngine,
+) -> Vec<VectorObject> {
+    let steps = effect.steps.clamp(1, 20);
+    let offset_mm = effect.offset_mm.abs().max(0.2);
+    let mut world_path = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        _ => obj.shape.to_local_path(),
+    };
+    world_path.apply_affine(obj.affine());
+
+    let mut contours: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut current: Vec<[f64; 2]> = Vec::new();
+    kurbo::flatten(world_path.iter(), 0.12, |el| match el {
+        PathEl::MoveTo(p) => {
+            if current.len() >= 3 {
+                contours.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+            current.push([p.x, p.y]);
+        }
+        PathEl::LineTo(p) => current.push([p.x, p.y]),
+        PathEl::ClosePath => {
+            if current.len() >= 3 {
+                contours.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+        _ => {}
+    });
+    if current.len() >= 3 {
+        contours.push(current);
+    }
+    if contours.is_empty() {
+        return Vec::new();
+    }
+
+    let sign = match effect.direction {
+        ContourDirection::Outside => 1.0,
+        ContourDirection::Inside => -1.0,
+    };
+    let base_fill = obj.style.solid_color().unwrap_or(Color::BLACK);
+
+    let mut results = Vec::new();
+    for step in 1..=steps {
+        let dist = sign * (step as f64) * offset_mm;
+        let mut offset_contours = Vec::new();
+        for poly in &contours {
+            if let Some(off) = offset_polygon(poly, dist, effect.corner) {
+                offset_contours.push(off);
+            }
+        }
+        if offset_contours.is_empty() {
+            continue;
+        }
+        let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj(&offset_contours);
+        let cleaned = overlay.overlay(OverlayRule::Subject, FillRule::EvenOdd);
+        let vp = VectorPath::from_polygons(&cleaned);
+        if vp.subpaths.is_empty() {
+            continue;
+        }
+        let bez = vp.to_kurbo();
+        let bbox = bez.bounding_box();
+        let cx = (bbox.x0 + bbox.x1) / 2.0;
+        let cy = (bbox.y0 + bbox.y1) / 2.0;
+        let mut centered = bez;
+        centered.apply_affine(Affine::translate((-cx, -cy)));
+        let centered_vp = VectorPath::from_kurbo(&centered);
+
+        let t = (step as f32) / (steps as f32);
+        let step_fill = lerp_color(base_fill, effect.fill_color, t);
+
+        let mut c_obj = VectorObject::new(
+            format!("{} Contour {}", obj.name, step),
+            ShapeKind::Path(centered_vp),
+            cx,
+            cy,
+        );
+        c_obj.style.fill = Some(FillStyle::Solid(step_fill));
+        c_obj.style.stroke = effect
+            .outline_color
+            .map(|oc| StrokeStyle::solid(oc, effect.outline_width_mm.max(0.0)));
+        c_obj.style.opacity = obj.style.opacity;
+        results.push(c_obj);
+    }
+
+    // Outside contours should draw outermost-first so inner steps sit on top
+    if effect.direction == ContourDirection::Outside {
+        results.reverse();
+    }
+    results
+}
+
+/// Breaks a live contour into independent `Path` objects (CorelDRAW `Cmd/Ctrl+K`).
+pub fn break_contour_apart(doc: &mut Document, id: Uuid, fonts: &FontEngine) -> Vec<Uuid> {
+    let Some(obj) = doc.find_object(id).cloned() else {
+        return Vec::new();
+    };
+    let Some(ref effect) = obj.contour else {
+        return Vec::new();
+    };
+    let direction = effect.direction;
+    let contour_objs = build_contour_with_effect(&obj, effect, fonts);
+    if contour_objs.is_empty() {
+        return Vec::new();
+    }
+
+    if let Some(target) = doc.find_object_mut(id) {
+        target.contour = None;
+    }
+
+    let ids: Vec<Uuid> = contour_objs.iter().map(|o| o.id).collect();
+    for layer in &mut doc.active_page_mut().layers {
+        if let Some(pos) = layer.objects.iter().position(|o| o.id == id) {
+            match direction {
+                ContourDirection::Outside => {
+                    for (offset, c) in contour_objs.into_iter().enumerate() {
+                        layer.objects.insert(pos + offset, c);
+                    }
+                }
+                ContourDirection::Inside => {
+                    for (offset, c) in contour_objs.into_iter().enumerate() {
+                        layer.objects.insert(pos + 1 + offset, c);
+                    }
+                }
+            }
+            return ids;
+        }
+    }
+    Vec::new()
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
+    Color::rgba(
+        mix(a.r, b.r),
+        mix(a.g, b.g),
+        mix(a.b, b.b),
+        mix(a.a, b.a),
+    )
+}
+
+fn signed_area(poly: &[[f64; 2]]) -> f64 {
+    let mut area = 0.0;
+    let n = poly.len();
+    for i in 0..n {
+        let a = poly[i];
+        let b = poly[(i + 1) % n];
+        area += a[0] * b[1] - b[0] * a[1];
+    }
+    area * 0.5
+}
+
+fn offset_polygon(poly: &[[f64; 2]], dist: f64, corner: ContourCorner) -> Option<Vec<[f64; 2]>> {
+    let n = poly.len();
+    if n < 3 {
+        return None;
+    }
+    let area = signed_area(poly);
+    let orient = if area >= 0.0 { 1.0 } else { -1.0 };
+    let d = dist * orient;
+
+    let mut out = Vec::with_capacity(n * 2);
+    for i in 0..n {
+        let prev = poly[(i + n - 1) % n];
+        let curr = poly[i];
+        let next = poly[(i + 1) % n];
+
+        let e1x = curr[0] - prev[0];
+        let e1y = curr[1] - prev[1];
+        let l1 = e1x.hypot(e1y);
+        let e2x = next[0] - curr[0];
+        let e2y = next[1] - curr[1];
+        let l2 = e2x.hypot(e2y);
+        if l1 < 1e-6 || l2 < 1e-6 {
+            continue;
+        }
+        let n1 = (e1y / l1, -e1x / l1);
+        let n2 = (e2y / l2, -e2x / l2);
+
+        let cross = n1.0 * n2.1 - n1.1 * n2.0;
+        let is_convex_corner = (cross * d) > 0.0;
+
+        match corner {
+            ContourCorner::Round if is_convex_corner => {
+                let a1 = (n1.1 * d.signum()).atan2(n1.0 * d.signum());
+                let a2 = (n2.1 * d.signum()).atan2(n2.0 * d.signum());
+                let mut delta = a2 - a1;
+                if delta > std::f64::consts::PI {
+                    delta -= std::f64::consts::TAU;
+                } else if delta < -std::f64::consts::PI {
+                    delta += std::f64::consts::TAU;
+                }
+                let arc_steps = ((delta.abs() / 0.35).ceil() as usize).clamp(2, 8);
+                let r = d.abs();
+                for s in 0..=arc_steps {
+                    let a = a1 + delta * (s as f64 / arc_steps as f64);
+                    out.push([curr[0] + a.cos() * r, curr[1] + a.sin() * r]);
+                }
+            }
+            ContourCorner::Bevel if is_convex_corner => {
+                out.push([curr[0] + n1.0 * d, curr[1] + n1.1 * d]);
+                out.push([curr[0] + n2.0 * d, curr[1] + n2.1 * d]);
+            }
+            _ => {
+                let bx = n1.0 + n2.0;
+                let by = n1.1 + n2.1;
+                let bl = bx.hypot(by);
+                if bl < 1e-5 {
+                    out.push([curr[0] + n1.0 * d, curr[1] + n1.1 * d]);
+                } else {
+                    let ux = bx / bl;
+                    let uy = by / bl;
+                    let cos_half = (ux * n1.0 + uy * n1.1).max(0.35);
+                    let scale = d / cos_half;
+                    out.push([curr[0] + ux * scale, curr[1] + uy * scale]);
+                }
+            }
+        }
+    }
+    if out.len() >= 3 {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Attaches a `ShapeKind::Text` object non-destructively onto `path_obj`'s curve (Live Fit Text to Path).
+pub fn attach_text_to_path(text_obj: &mut VectorObject, path_obj: &VectorObject) -> bool {
+    let ShapeKind::Text(ref mut td) = text_obj.shape else {
+        return false;
+    };
+    let local_path = VectorPath::from_kurbo(&path_obj.shape.to_local_path());
+    if local_path.subpaths.is_empty() {
+        return false;
+    }
+    td.on_path = Some(crate::shape::TextOnPath {
+        path: local_path,
+        distance_mm: 2.0,
+        offset_ratio: 0.0,
+        flip_side: false,
+        letter_spacing_mm: 0.0,
+    });
+    text_obj.set_affine(path_obj.affine());
+    true
+}
+
+/// Detaches `on_path` from a `ShapeKind::Text` object so it returns to straight text.
+pub fn detach_text_from_path(text_obj: &mut VectorObject) -> bool {
+    if let ShapeKind::Text(ref mut td) = text_obj.shape {
+        if td.on_path.take().is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Fits a `ShapeKind::Text` object along `path_obj`'s world curve, returning a new `ShapeKind::Path`.
+pub fn fit_text_to_path(
+    text_obj: &VectorObject,
+    path_obj: &VectorObject,
+    fonts: &FontEngine,
+) -> Option<VectorObject> {
+    let ShapeKind::Text(ref td) = text_obj.shape else {
+        return None;
+    };
+    let glyphs = fonts.glyph_outlines_with_advances(td);
+    if glyphs.is_empty() {
+        return None;
+    }
+
+    // Flatten target path into polyline
+    let target_bez = path_obj.world_path();
+    let mut poly: Vec<Point> = Vec::new();
+    kurbo::flatten(target_bez.iter(), 0.2, |el| match el {
+        PathEl::MoveTo(p) => {
+            if poly.is_empty() {
+                poly.push(p);
+            }
+        }
+        PathEl::LineTo(p) => poly.push(p),
+        PathEl::ClosePath => {
+            if let Some(&first) = poly.first() {
+                poly.push(first);
+            }
+        }
+        _ => {}
+    });
+    if poly.len() < 2 {
+        return None;
+    }
+
+    let mut cum_len = vec![0.0_f64; poly.len()];
+    for i in 1..poly.len() {
+        cum_len[i] = cum_len[i - 1] + poly[i - 1].distance(poly[i]);
+    }
+    let total_path_len = *cum_len.last()?;
+    if total_path_len < 1.0 {
+        return None;
+    }
+
+    let mut combined = BezPath::new();
+    let mut cursor_dist = 0.0_f64;
+    for (mut gpath, adv) in glyphs {
+        let mid_dist = (cursor_dist + adv / 2.0).min(total_path_len);
+        let (pos, angle) = sample_polyline(&poly, &cum_len, mid_dist);
+        let xf = Affine::translate((pos.x, pos.y)) * Affine::rotate(angle);
+        gpath.apply_affine(xf);
+        combined.extend(gpath.elements().iter().copied());
+        cursor_dist += adv;
+    }
+
+    let bbox = combined.bounding_box();
+    let cx = (bbox.x0 + bbox.x1) / 2.0;
+    let cy = (bbox.y0 + bbox.y1) / 2.0;
+    combined.apply_affine(Affine::translate((-cx, -cy)));
+    let vp = VectorPath::from_kurbo(&combined);
+    if vp.subpaths.is_empty() {
+        return None;
+    }
+
+    let mut out = VectorObject::new(
+        format!("{} (on Path)", text_obj.name),
+        ShapeKind::Path(vp),
+        cx,
+        cy,
+    );
+    out.style = text_obj.style.clone();
+    Some(out)
+}
+
+fn sample_polyline(poly: &[Point], cum: &[f64], dist: f64) -> (Point, f64) {
+    let idx = match cum.binary_search_by(|d| d.partial_cmp(&dist).unwrap()) {
+        Ok(i) => i.min(poly.len() - 2),
+        Err(i) => i.saturating_sub(1).min(poly.len() - 2),
+    };
+    let seg_len = (cum[idx + 1] - cum[idx]).max(1e-6);
+    let t = ((dist - cum[idx]) / seg_len).clamp(0.0, 1.0);
+    let a = poly[idx];
+    let b = poly[idx + 1];
+    let pos = a.lerp(b, t);
+    let angle = (b.y - a.y).atan2(b.x - a.x);
+    (pos, angle)
+}
+
+fn extract_world_subpaths(obj: &VectorObject, fonts: &FontEngine) -> Vec<(Vec<Point>, bool)> {
+    let mut bez = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        _ => obj.shape.to_local_path(),
+    };
+    bez.apply_affine(obj.affine());
+
+    let mut result: Vec<(Vec<Point>, bool)> = Vec::new();
+    let mut cur: Vec<Point> = Vec::new();
+    let mut closed = false;
+
+    kurbo::flatten(bez.iter(), 0.25, |el| match el {
+        PathEl::MoveTo(p) => {
+            if cur.len() >= 2 {
+                result.push((std::mem::take(&mut cur), closed));
+            } else {
+                cur.clear();
+            }
+            closed = false;
+            cur.push(p);
+        }
+        PathEl::LineTo(p) => {
+            if cur.last().map(|&prev| prev.distance(p) > 1e-4).unwrap_or(true) {
+                cur.push(p);
+            }
+        }
+        PathEl::ClosePath => {
+            closed = true;
+            if let Some(&first) = cur.first() {
+                if cur.last().map(|&last| last.distance(first) > 1e-4).unwrap_or(false) {
+                    cur.push(first);
+                }
+            }
+        }
+        _ => {}
+    });
+    if cur.len() >= 2 {
+        result.push((cur, closed));
+    }
+    result
+}
+
+fn resample_polyline(pts: &[Point], count: usize) -> Vec<Point> {
+    if pts.len() < 2 || count < 2 {
+        return pts.to_vec();
+    }
+    let mut cum = vec![0.0_f64; pts.len()];
+    for i in 1..pts.len() {
+        cum[i] = cum[i - 1] + pts[i - 1].distance(pts[i]);
+    }
+    let total = *cum.last().unwrap_or(&0.0);
+    if total < 1e-5 {
+        return vec![pts[0]; count];
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let d = total * (i as f64) / ((count - 1) as f64);
+        let (p, _) = sample_polyline(pts, &cum, d);
+        out.push(p);
+    }
+    out
+}
+
+/// CorelDRAW Blend Tool: creates a `Group` of `steps` smoothly morphed intermediate objects
+/// (interpolating geometry, fill color, outline color/width, and opacity) between `obj_a` and `obj_b`.
+pub fn create_blend(
+    obj_a: &VectorObject,
+    obj_b: &VectorObject,
+    fonts: &FontEngine,
+    steps: usize,
+) -> Option<VectorObject> {
+    let steps = steps.clamp(1, 50);
+    let subs_a = extract_world_subpaths(obj_a, fonts);
+    let subs_b = extract_world_subpaths(obj_b, fonts);
+    if subs_a.is_empty() || subs_b.is_empty() {
+        return None;
+    }
+
+    let sub_count = subs_a.len().max(subs_b.len());
+    let sample_n = 64usize;
+    let resampled_a: Vec<(Vec<Point>, bool)> = (0..sub_count)
+        .map(|i| {
+            let (ref pts, cl) = subs_a[i % subs_a.len()];
+            (resample_polyline(pts, sample_n), cl)
+        })
+        .collect();
+    let resampled_b: Vec<(Vec<Point>, bool)> = (0..sub_count)
+        .map(|i| {
+            let (ref pts, cl) = subs_b[i % subs_b.len()];
+            (resample_polyline(pts, sample_n), cl)
+        })
+        .collect();
+
+    let fill_a = obj_a.style.fill.as_ref().map(|f| match f {
+        FillStyle::Solid(c) => *c,
+        FillStyle::Fountain(ff) => ff.start_color,
+    });
+    let fill_b = obj_b.style.fill.as_ref().map(|f| match f {
+        FillStyle::Solid(c) => *c,
+        FillStyle::Fountain(ff) => ff.start_color,
+    });
+
+    let mut children = Vec::with_capacity(steps);
+    for step in 1..=steps {
+        let t = step as f64 / (steps + 1) as f64;
+        let mut bez = BezPath::new();
+        for s in 0..sub_count {
+            let (ref pa, cl_a) = resampled_a[s];
+            let (ref pb, cl_b) = resampled_b[s];
+            for k in 0..sample_n {
+                let p = pa[k].lerp(pb[k], t);
+                if k == 0 {
+                    bez.move_to(p);
+                } else {
+                    bez.line_to(p);
+                }
+            }
+            if cl_a || cl_b {
+                bez.close_path();
+            }
+        }
+        let bbox = bez.bounding_box();
+        let cx = (bbox.x0 + bbox.x1) * 0.5;
+        let cy = (bbox.y0 + bbox.y1) * 0.5;
+        bez.apply_affine(Affine::translate((-cx, -cy)));
+        let vp = VectorPath::from_kurbo(&bez);
+
+        let mut item = VectorObject::new(format!("Blend {}", step), ShapeKind::Path(vp), cx, cy);
+        item.style.fill = match (fill_a, fill_b) {
+            (Some(ca), Some(cb)) => Some(FillStyle::Solid(lerp_color(ca, cb, t as f32))),
+            (Some(ca), None) => Some(FillStyle::Solid(ca)),
+            (None, Some(cb)) => Some(FillStyle::Solid(cb)),
+            (None, None) => None,
+        };
+        item.style.stroke = match (&obj_a.style.stroke, &obj_b.style.stroke) {
+            (Some(sa), Some(sb)) => Some(StrokeStyle {
+                color: lerp_color(sa.color, sb.color, t as f32),
+                width_mm: sa.width_mm + (sb.width_mm - sa.width_mm) * t,
+                dash_pattern: sa.dash_pattern.clone(),
+                cap: sa.cap,
+                join: sa.join,
+                behind_fill: sa.behind_fill,
+                scale_with_object: sa.scale_with_object,
+                start_arrow: sa.start_arrow,
+                end_arrow: sa.end_arrow,
+            }),
+            (Some(sa), None) => Some(sa.clone()),
+            (None, Some(sb)) => Some(sb.clone()),
+            (None, None) => None,
+        };
+        item.style.opacity =
+            obj_a.style.opacity + (obj_b.style.opacity - obj_a.style.opacity) * t as f32;
+        children.push(item);
+    }
+
+    let mut group = VectorObject::new(
+        format!("Blend ({} steps)", steps),
+        ShapeKind::Group(children),
+        0.0,
+        0.0,
+    );
+    group.style.stroke = None;
+    Some(group)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopePreset {
+    ArcUp,
+    ArcDown,
+    Wave,
+    Bulge,
+    Pinch,
+    PerspectiveTop,
+    PerspectiveBottom,
+    PerspectiveRight,
+    PerspectiveLeft,
+}
+
+fn warp_point(pt: Point, bounds: kurbo::Rect, preset: EnvelopePreset, strength: f64) -> Point {
+    let w = bounds.width().max(1.0);
+    let h = bounds.height().max(1.0);
+    let cx = (bounds.x0 + bounds.x1) * 0.5;
+    let cy = (bounds.y0 + bounds.y1) * 0.5;
+    let u = ((pt.x - cx) / (w * 0.5)).clamp(-1.0, 1.0);
+    let v = ((pt.y - cy) / (h * 0.5)).clamp(-1.0, 1.0);
+    let s = strength.clamp(-1.0, 1.0);
+
+    match preset {
+        EnvelopePreset::ArcUp => Point::new(pt.x, pt.y - s * h * 0.5 * (1.0 - u * u)),
+        EnvelopePreset::ArcDown => Point::new(pt.x, pt.y + s * h * 0.5 * (1.0 - u * u)),
+        EnvelopePreset::Wave => {
+            Point::new(pt.x, pt.y + s * h * 0.35 * (u * std::f64::consts::PI).sin())
+        }
+        EnvelopePreset::Bulge => {
+            let factor = 1.0 + s * 0.55 * (1.0 - u * u);
+            Point::new(pt.x, cy + (pt.y - cy) * factor)
+        }
+        EnvelopePreset::Pinch => {
+            let factor = (1.0 - s * 0.55 * (1.0 - u * u)).max(0.15);
+            Point::new(pt.x, cy + (pt.y - cy) * factor)
+        }
+        EnvelopePreset::PerspectiveTop => {
+            let sx = (1.0 - s * 0.55 * (1.0 - v) * 0.5).max(0.15);
+            Point::new(cx + (pt.x - cx) * sx, pt.y)
+        }
+        EnvelopePreset::PerspectiveBottom => {
+            let sx = (1.0 - s * 0.55 * (1.0 + v) * 0.5).max(0.15);
+            Point::new(cx + (pt.x - cx) * sx, pt.y)
+        }
+        EnvelopePreset::PerspectiveRight => {
+            let sy = (1.0 - s * 0.55 * (1.0 + u) * 0.5).max(0.15);
+            Point::new(pt.x, cy + (pt.y - cy) * sy)
+        }
+        EnvelopePreset::PerspectiveLeft => {
+            let sy = (1.0 - s * 0.55 * (1.0 - u) * 0.5).max(0.15);
+            Point::new(pt.x, cy + (pt.y - cy) * sy)
+        }
+    }
+}
+
+fn subdivide_and_warp_bez(
+    bez: &BezPath,
+    bounds: kurbo::Rect,
+    preset: EnvelopePreset,
+    strength: f64,
+) -> BezPath {
+    let max_seg = (bounds.width().max(bounds.height()) / 24.0).clamp(0.5, 4.0);
+    let mut out = BezPath::new();
+    let mut last_pt: Option<Point> = None;
+
+    kurbo::flatten(bez.iter(), 0.25, |el| match el {
+        PathEl::MoveTo(p) => {
+            out.move_to(warp_point(p, bounds, preset, strength));
+            last_pt = Some(p);
+        }
+        PathEl::LineTo(p) => {
+            if let Some(prev) = last_pt {
+                let d = prev.distance(p);
+                let n = ((d / max_seg).ceil() as usize).clamp(1, 32);
+                for i in 1..=n {
+                    let q = prev.lerp(p, i as f64 / n as f64);
+                    out.line_to(warp_point(q, bounds, preset, strength));
+                }
+            } else {
+                out.line_to(warp_point(p, bounds, preset, strength));
+            }
+            last_pt = Some(p);
+        }
+        PathEl::ClosePath => {
+            out.close_path();
+        }
+        _ => {}
+    });
+    out
+}
+
+fn warp_object_with_bounds(
+    obj: &VectorObject,
+    parent_aff: Affine,
+    bounds: kurbo::Rect,
+    fonts: &FontEngine,
+    preset: EnvelopePreset,
+    strength: f64,
+) -> Option<VectorObject> {
+    let aff = parent_aff * obj.affine();
+    if let ShapeKind::Group(ref children) = obj.shape {
+        let warped_children: Vec<VectorObject> = children
+            .iter()
+            .filter_map(|c| warp_object_with_bounds(c, aff, bounds, fonts, preset, strength))
+            .collect();
+        if warped_children.is_empty() {
+            return None;
+        }
+        let mut g = VectorObject::new(
+            format!("{} (Warped)", obj.name),
+            ShapeKind::Group(warped_children),
+            0.0,
+            0.0,
+        );
+        g.style.stroke = None;
+        return Some(g);
+    }
+    if matches!(obj.shape, ShapeKind::Bitmap(_)) {
+        return None;
+    }
+
+    let mut bez = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        _ => obj.shape.to_local_path(),
+    };
+    bez.apply_affine(aff);
+
+    let mut warped = subdivide_and_warp_bez(&bez, bounds, preset, strength);
+    let wb = warped.bounding_box();
+    let cx = (wb.x0 + wb.x1) * 0.5;
+    let cy = (wb.y0 + wb.y1) * 0.5;
+    warped.apply_affine(Affine::translate((-cx, -cy)));
+    let vp = VectorPath::from_kurbo(&warped);
+    if vp.subpaths.is_empty() {
+        return None;
+    }
+
+    let mut out = VectorObject::new(
+        format!("{} (Warped)", obj.name),
+        ShapeKind::Path(vp),
+        cx,
+        cy,
+    );
+    out.style = obj.style.clone();
+    Some(out)
+}
+
+/// CorelDRAW Envelope / Perspective Warp: deforms a vector object (including Text & Groups)
+/// using an arc, wave, bulge, pinch, or 4-side perspective preset.
+pub fn apply_envelope_warp(
+    obj: &VectorObject,
+    fonts: &FontEngine,
+    preset: EnvelopePreset,
+    strength: f64,
+) -> Option<VectorObject> {
+    let bounds = fonts.object_world_bounds(obj);
+    warp_object_with_bounds(obj, Affine::IDENTITY, bounds, fonts, preset, strength)
+}

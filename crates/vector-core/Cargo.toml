@@ -1,0 +1,17 @@
+[package]
+name = "vector-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+kurbo.workspace = true
+i_overlay.workspace = true
+fontdb.workspace = true
+ttf-parser.workspace = true
+usvg.workspace = true
+vtracer.workspace = true
+pdf-writer.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
