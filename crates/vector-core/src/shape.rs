@@ -125,10 +125,74 @@ impl FountainFill {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PatternKind {
+    DiagonalHatch,
+    CrossHatch,
+    PolkaDots,
+    Checkerboard,
+    Grid,
+    HorizontalStripes,
+}
+
+impl PatternKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            PatternKind::DiagonalHatch => "Diagonal Hatch",
+            PatternKind::CrossHatch => "Cross Hatch",
+            PatternKind::PolkaDots => "Polka Dots",
+            PatternKind::Checkerboard => "Checkerboard",
+            PatternKind::Grid => "Grid",
+            PatternKind::HorizontalStripes => "Horizontal Stripes",
+        }
+    }
+
+    pub const ALL: [PatternKind; 6] = [
+        PatternKind::DiagonalHatch,
+        PatternKind::CrossHatch,
+        PatternKind::PolkaDots,
+        PatternKind::Checkerboard,
+        PatternKind::Grid,
+        PatternKind::HorizontalStripes,
+    ];
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatternFill {
+    pub kind: PatternKind,
+    pub foreground: Color,
+    pub background: Color,
+    /// Tile size in millimeters.
+    pub scale_mm: f64,
+    /// Pattern rotation in degrees.
+    pub angle_deg: f64,
+    /// Relative line/dot weight (0.08..=0.45).
+    #[serde(default = "default_pattern_weight")]
+    pub line_weight: f64,
+}
+
+fn default_pattern_weight() -> f64 {
+    0.22
+}
+
+impl Default for PatternFill {
+    fn default() -> Self {
+        Self {
+            kind: PatternKind::DiagonalHatch,
+            foreground: Color::rgb(0, 114, 188),
+            background: Color::WHITE,
+            scale_mm: 6.0,
+            angle_deg: 0.0,
+            line_weight: 0.22,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FillStyle {
     Solid(Color),
     Fountain(FountainFill),
+    Pattern(PatternFill),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

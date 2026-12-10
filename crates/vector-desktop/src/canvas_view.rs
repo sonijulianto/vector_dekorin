@@ -242,6 +242,8 @@ pub struct CanvasState {
     pub table_rows: usize,
     pub context_menu_pos: Option<Pos2>,
     pub active_smart_guides: Vec<SmartGuideLine>,
+    pub powerclip_frame_outline: Option<kurbo::BezPath>,
+    pub pending_enter_powerclip: Option<Uuid>,
     pub last_frame_rgba: Vec<u8>,
     pub last_frame_size: (u32, u32),
 }
@@ -280,6 +282,8 @@ impl Default for CanvasState {
             table_rows: 3,
             context_menu_pos: None,
             active_smart_guides: Vec::new(),
+            powerclip_frame_outline: None,
+            pending_enter_powerclip: None,
             last_frame_rgba: Vec::new(),
             last_frame_size: (0, 0),
         }
@@ -858,6 +862,12 @@ impl CanvasState {
                                     self.focus_text_editor = true;
                                     return;
                                 }
+                                if !obj.powerclip_contents.is_empty()
+                                    && self.powerclip_frame_outline.is_none()
+                                {
+                                    self.pending_enter_powerclip = Some(hit_id);
+                                    return;
+                                }
                             }
                         }
                         if shift {
@@ -1266,6 +1276,13 @@ impl CanvasState {
                                             vec![
                                                 ColorStop { offset: 0.0, color: *c },
                                                 ColorStop { offset: 1.0, color: Color::WHITE },
+                                            ],
+                                        ),
+                                        Some(FillStyle::Pattern(pat)) => (
+                                            FountainKind::Linear,
+                                            vec![
+                                                ColorStop { offset: 0.0, color: pat.foreground },
+                                                ColorStop { offset: 1.0, color: pat.background },
                                             ],
                                         ),
                                         None => (
@@ -2415,6 +2432,35 @@ impl CanvasState {
                 let fill = if idx == 0 { Color32::from_rgb(76, 175, 80) } else { Color32::WHITE };
                 painter.rect_filled(Rect::from_center_size(p, Vec2::splat(6.0)), 0.0, fill);
             }
+        }
+
+        // CorelDRAW-style blue PowerClip frame wireframe while editing PowerClip contents in-place
+        if let Some(ref frame_bez) = self.powerclip_frame_outline {
+            let stroke = Stroke::new(2.0_f32, Color32::from_rgb(0, 174, 239));
+            let mut sub_pts: Vec<Pos2> = Vec::new();
+            let flush = |pts: &mut Vec<Pos2>| {
+                if pts.len() >= 2 {
+                    painter.add(egui::Shape::line(pts.clone(), stroke));
+                }
+                pts.clear();
+            };
+            kurbo::flatten(frame_bez.elements().iter().copied(), 0.25, |el| match el {
+                kurbo::PathEl::MoveTo(p) => {
+                    flush(&mut sub_pts);
+                    sub_pts.push(to_pos(p));
+                }
+                kurbo::PathEl::LineTo(p) => {
+                    sub_pts.push(to_pos(p));
+                }
+                kurbo::PathEl::ClosePath => {
+                    if let Some(&first) = sub_pts.first() {
+                        sub_pts.push(first);
+                    }
+                    flush(&mut sub_pts);
+                }
+                _ => {}
+            });
+            flush(&mut sub_pts);
         }
 
         // Shape creation / Marquee preview

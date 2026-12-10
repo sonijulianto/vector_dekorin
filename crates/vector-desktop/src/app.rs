@@ -189,6 +189,24 @@ impl Default for FindReplaceColorDialog {
     }
 }
 
+struct DocTab {
+    doc: Document,
+    history: History,
+    selected_ids: Vec<Uuid>,
+    current_file: Option<PathBuf>,
+    viewport_center_mm: (f64, f64),
+    viewport_px_per_mm: f32,
+}
+
+struct PowerClipEditSession {
+    container_id: Uuid,
+    container_name: String,
+    content_ids: Vec<Uuid>,
+    other_ids_before: Vec<Uuid>,
+    doc_snapshot_before: Document,
+    was_locked: bool,
+}
+
 struct SmartDupTracker {
     dup_ids: Vec<Uuid>,
     orig_center: kurbo::Point,
@@ -235,6 +253,13 @@ pub struct VectorDekorinApp {
     /// CorelDRAW 9-point Object Origin anchor `(col: 0..=2, row: 0..=2)`, default `(1, 1)` center.
     object_origin: (u8, u8),
     copy_props: CopyPropsDialog,
+    powerclip_edit: Option<PowerClipEditSession>,
+    /// Multi-document tabs: `doc_tabs[active_tab_idx]` is `None` (live in `self.doc` etc.);
+    /// every other slot holds `Some(DocTab)` preserving exact tab order.
+    doc_tabs: Vec<Option<DocTab>>,
+    active_tab_idx: usize,
+    shortcuts_dialog_open: bool,
+    shortcuts_filter: String,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -343,6 +368,11 @@ impl Default for VectorDekorinApp {
             open_flyout: None,
             object_origin: (1, 1),
             copy_props: CopyPropsDialog::default(),
+            powerclip_edit: None,
+            doc_tabs: vec![None],
+            active_tab_idx: 0,
+            shortcuts_dialog_open: false,
+            shortcuts_filter: String::new(),
         }
     }
 }
@@ -370,6 +400,20 @@ impl VectorDekorinApp {
                 self.open_document();
             } else if cmd && i.key_pressed(Key::N) {
                 self.new_document();
+            } else if cmd && i.key_pressed(Key::W) {
+                let idx = self.active_tab_idx;
+                self.close_tab(idx);
+            } else if cmd && i.key_pressed(Key::Tab) {
+                if self.doc_tabs.len() > 1 {
+                    let next = if shift {
+                        (self.active_tab_idx + self.doc_tabs.len() - 1) % self.doc_tabs.len()
+                    } else {
+                        (self.active_tab_idx + 1) % self.doc_tabs.len()
+                    };
+                    self.switch_to_tab(next);
+                }
+            } else if i.key_pressed(Key::F1) {
+                self.shortcuts_dialog_open = true;
             } else if cmd && i.key_pressed(Key::I) {
                 self.import_asset();
             } else if cmd && i.key_pressed(Key::E) {
@@ -459,8 +503,243 @@ impl VectorDekorinApp {
                 self.run_align(AlignMode::CenterH, "Align Center H");
             } else if !cmd && i.key_pressed(Key::E) {
                 self.run_align(AlignMode::CenterV, "Align Center V");
+            } else if i.key_pressed(Key::Escape)
+                && self.powerclip_edit.is_some()
+                && self.canvas.editing_text_id.is_none()
+                && self.canvas.context_menu_pos.is_none()
+            {
+                self.finish_powerclip_edit();
             }
         });
+    }
+
+    fn clear_transient_canvas_state(&mut self) {
+        self.canvas.editing_text_id = None;
+        self.canvas.drag = None;
+        self.canvas.pen_draft = None;
+        self.canvas.selected_node = None;
+        self.canvas.selected_guideline_id = None;
+        self.canvas.context_menu_pos = None;
+        self.canvas.active_smart_guides.clear();
+        self.canvas.powerclip_frame_outline = None;
+        self.smart_dup = None;
+    }
+
+    fn is_current_tab_pristine(&self) -> bool {
+        self.current_file.is_none()
+            && !self.history.can_undo()
+            && self.doc.pages.len() == 1
+            && self.doc.all_objects_iter().next().is_none()
+    }
+
+    fn tab_title(&self, idx: usize) -> String {
+        let (file_opt, doc_name) = if idx == self.active_tab_idx {
+            (&self.current_file, self.doc.name.as_str())
+        } else if let Some(Some(t)) = self.doc_tabs.get(idx) {
+            (&t.current_file, t.doc.name.as_str())
+        } else {
+            return "Untitled".to_string();
+        };
+        if let Some(p) = file_opt {
+            if let Some(fname) = p.file_name().and_then(|s| s.to_str()) {
+                return fname.to_string();
+            }
+        }
+        doc_name.to_string()
+    }
+
+    fn switch_to_tab(&mut self, idx: usize) {
+        if idx == self.active_tab_idx || idx >= self.doc_tabs.len() {
+            return;
+        }
+        if self.powerclip_edit.is_some() {
+            self.finish_powerclip_edit();
+        }
+        self.clear_transient_canvas_state();
+        let Some(next) = self.doc_tabs[idx].take() else {
+            return;
+        };
+        let old = DocTab {
+            doc: std::mem::replace(&mut self.doc, next.doc),
+            history: std::mem::replace(&mut self.history, next.history),
+            selected_ids: std::mem::replace(&mut self.selected_ids, next.selected_ids),
+            current_file: std::mem::replace(&mut self.current_file, next.current_file),
+            viewport_center_mm: self.canvas.viewport.center_mm,
+            viewport_px_per_mm: self.canvas.viewport.px_per_mm,
+        };
+        self.doc_tabs[self.active_tab_idx] = Some(old);
+        self.canvas.viewport.center_mm = next.viewport_center_mm;
+        self.canvas.viewport.px_per_mm = next.viewport_px_per_mm;
+        self.active_tab_idx = idx;
+        self.status_message = format!("Switched to tab: {}", self.tab_title(idx));
+    }
+
+    fn open_in_new_tab(&mut self, doc: Document, file: Option<PathBuf>, status: String) {
+        if self.powerclip_edit.is_some() {
+            self.finish_powerclip_edit();
+        }
+        self.clear_transient_canvas_state();
+        if self.is_current_tab_pristine() {
+            self.doc = doc;
+            self.history = History::default();
+            self.selected_ids.clear();
+            self.current_file = file;
+        } else {
+            let old = DocTab {
+                doc: std::mem::replace(&mut self.doc, doc),
+                history: std::mem::replace(&mut self.history, History::default()),
+                selected_ids: std::mem::take(&mut self.selected_ids),
+                current_file: std::mem::replace(&mut self.current_file, file),
+                viewport_center_mm: self.canvas.viewport.center_mm,
+                viewport_px_per_mm: self.canvas.viewport.px_per_mm,
+            };
+            self.doc_tabs[self.active_tab_idx] = Some(old);
+            self.doc_tabs.push(None);
+            self.active_tab_idx = self.doc_tabs.len() - 1;
+        }
+        self.last_autosaved_doc = Some(self.doc.clone());
+        self.canvas.zoom_to_page(&self.doc);
+        self.status_message = status;
+    }
+
+    fn close_tab(&mut self, idx: usize) {
+        if idx >= self.doc_tabs.len() {
+            return;
+        }
+        if self.doc_tabs.len() <= 1 {
+            if self.powerclip_edit.is_some() {
+                self.cancel_powerclip_edit();
+            }
+            self.clear_transient_canvas_state();
+            self.doc = Document::default();
+            self.history = History::default();
+            self.selected_ids.clear();
+            self.current_file = None;
+            self.last_autosaved_doc = Some(self.doc.clone());
+            self.canvas.zoom_to_page(&self.doc);
+            self.status_message = "Reset to new blank document".to_string();
+            return;
+        }
+        if idx == self.active_tab_idx {
+            if self.powerclip_edit.is_some() {
+                self.cancel_powerclip_edit();
+            }
+            self.clear_transient_canvas_state();
+            self.doc_tabs.remove(idx);
+            let new_idx = idx.min(self.doc_tabs.len() - 1);
+            if let Some(next) = self.doc_tabs[new_idx].take() {
+                self.doc = next.doc;
+                self.history = next.history;
+                self.selected_ids = next.selected_ids;
+                self.current_file = next.current_file;
+                self.canvas.viewport.center_mm = next.viewport_center_mm;
+                self.canvas.viewport.px_per_mm = next.viewport_px_per_mm;
+            }
+            self.active_tab_idx = new_idx;
+            self.status_message = format!("Closed tab — active: {}", self.tab_title(new_idx));
+        } else {
+            self.doc_tabs.remove(idx);
+            if idx < self.active_tab_idx {
+                self.active_tab_idx -= 1;
+            }
+        }
+    }
+
+    fn draw_document_tabs(&mut self, ctx: &egui::Context) {
+        let mut switch_to: Option<usize> = None;
+        let mut close_idx: Option<usize> = None;
+        let mut open_new = false;
+        let tab_count = self.doc_tabs.len();
+
+        egui::TopBottomPanel::top("document_tabs_bar")
+            .frame(
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(30, 32, 37))
+                    .inner_margin(egui::Margin::symmetric(6.0, 3.0))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(52, 55, 63))),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for i in 0..tab_count {
+                        let is_active = i == self.active_tab_idx;
+                        let title = self.tab_title(i);
+                        let bg = if is_active {
+                            Color32::from_rgb(46, 50, 58)
+                        } else {
+                            Color32::from_rgb(34, 36, 42)
+                        };
+                        let border = if is_active {
+                            Stroke::new(1.2_f32, Color32::from_rgb(76, 175, 80))
+                        } else {
+                            Stroke::new(1.0_f32, Color32::from_rgb(54, 57, 65))
+                        };
+                        egui::Frame::none()
+                            .fill(bg)
+                            .stroke(border)
+                            .rounding(egui::Rounding {
+                                nw: 4.0,
+                                ne: 4.0,
+                                sw: 0.0,
+                                se: 0.0,
+                            })
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let label_color = if is_active {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(175, 180, 190)
+                                    };
+                                    let lbl = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(title)
+                                                .size(11.5)
+                                                .color(label_color),
+                                        )
+                                        .sense(egui::Sense::click()),
+                                    );
+                                    if lbl.clicked() && !is_active {
+                                        switch_to = Some(i);
+                                    }
+                                    let close_btn = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("x")
+                                                    .size(10.5)
+                                                    .color(Color32::from_rgb(160, 165, 175)),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Close Tab (Ctrl+W)");
+                                    if close_btn.clicked() {
+                                        close_idx = Some(i);
+                                    }
+                                });
+                            });
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("+").strong().size(12.0))
+                                .min_size(egui::vec2(22.0, 20.0)),
+                        )
+                        .on_hover_text("New Document Tab (Ctrl+N)")
+                        .clicked()
+                    {
+                        open_new = true;
+                    }
+                });
+            });
+
+        if let Some(i) = close_idx {
+            self.close_tab(i);
+        } else if let Some(i) = switch_to {
+            self.switch_to_tab(i);
+        }
+        if open_new {
+            self.new_document();
+        }
     }
 
     fn new_document(&mut self) {
@@ -468,13 +747,9 @@ impl VectorDekorinApp {
     }
 
     fn new_document_with_size(&mut self, name: String, width_mm: f64, height_mm: f64) {
-        self.doc = Document::new_with_size(name.clone(), width_mm, height_mm);
-        self.history = History::default();
-        self.selected_ids.clear();
-        self.current_file = None;
-        self.last_autosaved_doc = Some(self.doc.clone());
-        self.canvas.zoom_to_page(&self.doc);
-        self.status_message = format!("New document: {} ({:.0} x {:.0} mm)", name, width_mm, height_mm);
+        let doc = Document::new_with_size(name.clone(), width_mm, height_mm);
+        let status = format!("New document: {} ({:.0} x {:.0} mm)", name, width_mm, height_mm);
+        self.open_in_new_tab(doc, None, status);
     }
 
     fn record_recent_file(&mut self, path: &Path) {
@@ -485,17 +760,27 @@ impl VectorDekorinApp {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        // If already open in an existing tab, just switch to it
+        for i in 0..self.doc_tabs.len() {
+            let matches_path = if i == self.active_tab_idx {
+                self.current_file.as_ref() == Some(&path)
+            } else {
+                self.doc_tabs[i]
+                    .as_ref()
+                    .and_then(|t| t.current_file.as_ref())
+                    == Some(&path)
+            };
+            if matches_path {
+                self.switch_to_tab(i);
+                return;
+            }
+        }
         match std::fs::read_to_string(&path) {
             Ok(content) => match Document::from_vdek_json(&content) {
                 Ok(doc) => {
-                    self.doc = doc;
-                    self.history = History::default();
-                    self.selected_ids.clear();
-                    self.current_file = Some(path.clone());
-                    self.last_autosaved_doc = Some(self.doc.clone());
                     self.record_recent_file(&path);
-                    self.canvas.zoom_to_page(&self.doc);
-                    self.status_message = format!("Opened {}", path.display());
+                    let status = format!("Opened {}", path.display());
+                    self.open_in_new_tab(doc, Some(path), status);
                 }
                 Err(e) => {
                     self.status_message = format!("Failed to parse file: {}", e);
@@ -521,6 +806,8 @@ impl VectorDekorinApp {
         match std::fs::read_to_string(&p) {
             Ok(content) => match Document::from_vdek_json(&content) {
                 Ok(doc) => {
+                    self.powerclip_edit = None;
+                    self.canvas.powerclip_frame_outline = None;
                     self.doc = doc;
                     self.history = History::default();
                     self.selected_ids.clear();
@@ -1124,8 +1411,21 @@ impl VectorDekorinApp {
                                 self.powerclip_selected();
                                 close = true;
                             }
+                            if single_has_pc && self.powerclip_edit.is_none() {
+                                if ui.button("Edit PowerClip").clicked() {
+                                    let cid = self.selected_ids[0];
+                                    self.enter_powerclip_edit(cid);
+                                    close = true;
+                                }
+                            }
                             if single_has_pc && ui.button("Extract PowerClip").clicked() {
                                 self.extract_selected_powerclip();
+                                close = true;
+                            }
+                            if self.powerclip_edit.is_some()
+                                && ui.button("Finish Editing PowerClip (Esc)").clicked()
+                            {
+                                self.finish_powerclip_edit();
                                 close = true;
                             }
                             ui.separator();
@@ -1362,6 +1662,151 @@ impl VectorDekorinApp {
             self.history.push_snapshot("Extract PowerClip", prev);
             self.selected_ids = extracted;
             self.status_message = "Extracted PowerClip contents".to_string();
+        }
+    }
+
+    fn enter_powerclip_edit(&mut self, container_id: Uuid) {
+        if self.powerclip_edit.is_some() {
+            self.finish_powerclip_edit();
+        }
+        let Some(container) = self.doc.find_object(container_id).cloned() else {
+            return;
+        };
+        if container.powerclip_contents.is_empty() {
+            return;
+        }
+        let doc_snapshot_before = self.doc.clone();
+        let other_ids_before: Vec<Uuid> = self.doc.all_objects_iter().map(|o| o.id).collect();
+
+        // Compute world-space clipping frame outline so CorelDRAW's blue boundary stays visible
+        let mut frame_bez = match &container.shape {
+            ShapeKind::Text(td) => self.font_engine.text_to_local_path(td),
+            _ => container.shape.to_local_path(),
+        };
+        frame_bez.apply_affine(container.affine());
+        self.canvas.powerclip_frame_outline = Some(frame_bez);
+
+        let was_locked = container.locked;
+        if let Some(c_mut) = self.doc.find_object_mut(container_id) {
+            c_mut.locked = true;
+        }
+
+        let content_ids = extract_powerclip(&mut self.doc, container_id);
+        if content_ids.is_empty() {
+            self.canvas.powerclip_frame_outline = None;
+            self.doc = doc_snapshot_before;
+            return;
+        }
+
+        self.selected_ids = content_ids.clone();
+        self.active_tool = ToolKind::Pick;
+        self.canvas.pick_mode = crate::tools::PickMode::Resize;
+        self.status_message = format!(
+            "Editing PowerClip '{}' — geser/edit isi lalu klik Finish atau tekan Esc",
+            container.name
+        );
+        self.powerclip_edit = Some(PowerClipEditSession {
+            container_id,
+            container_name: container.name,
+            content_ids,
+            other_ids_before,
+            doc_snapshot_before,
+            was_locked,
+        });
+    }
+
+    fn finish_powerclip_edit(&mut self) {
+        let Some(session) = self.powerclip_edit.take() else {
+            return;
+        };
+        self.canvas.powerclip_frame_outline = None;
+        self.canvas.editing_text_id = None;
+
+        if let Some(c_mut) = self.doc.find_object_mut(session.container_id) {
+            c_mut.locked = session.was_locked;
+        }
+
+        // Pack all original contents still present + any newly created/duplicated objects during edit
+        let mut pack_ids: Vec<Uuid> = Vec::new();
+        for layer in &self.doc.active_page().layers {
+            for obj in &layer.objects {
+                if obj.id == session.container_id {
+                    continue;
+                }
+                if session.content_ids.contains(&obj.id)
+                    || !session.other_ids_before.contains(&obj.id)
+                {
+                    pack_ids.push(obj.id);
+                }
+            }
+        }
+        if !pack_ids.is_empty() {
+            powerclip_inside(&mut self.doc, &pack_ids, session.container_id);
+        }
+        self.history
+            .push_snapshot("Edit PowerClip", session.doc_snapshot_before);
+        self.selected_ids = vec![session.container_id];
+        self.status_message = format!("Finished editing PowerClip '{}'", session.container_name);
+    }
+
+    fn cancel_powerclip_edit(&mut self) {
+        let Some(session) = self.powerclip_edit.take() else {
+            return;
+        };
+        self.canvas.powerclip_frame_outline = None;
+        self.canvas.editing_text_id = None;
+        self.doc = session.doc_snapshot_before;
+        self.selected_ids = vec![session.container_id];
+        self.status_message = format!("Canceled editing PowerClip '{}'", session.container_name);
+    }
+
+    fn draw_powerclip_edit_bar(&mut self, ctx: &egui::Context) {
+        let Some(ref session) = self.powerclip_edit else {
+            return;
+        };
+        let label = format!("Editing PowerClip: {}", session.container_name);
+        let mut finish = false;
+        let mut cancel = false;
+        egui::Area::new(egui::Id::new("powerclip_edit_bar"))
+            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 102.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(28, 34, 42))
+                    .stroke(Stroke::new(1.5_f32, Color32::from_rgb(0, 174, 239)))
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::symmetric(12.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(label)
+                                    .strong()
+                                    .color(Color32::from_rgb(130, 220, 255)),
+                            );
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Finish Editing (Esc)")
+                                            .strong()
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(Color32::from_rgb(46, 125, 50)),
+                                )
+                                .clicked()
+                            {
+                                finish = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+        if finish {
+            self.finish_powerclip_edit();
+        } else if cancel {
+            self.cancel_powerclip_edit();
         }
     }
 
@@ -1796,11 +2241,31 @@ impl VectorDekorinApp {
                             self.powerclip_selected();
                             ui.close_menu();
                         }
+                        let single_has_pc = self.selected_ids.len() == 1
+                            && self
+                                .doc
+                                .find_object(self.selected_ids[0])
+                                .map(|o| !o.powerclip_contents.is_empty())
+                                .unwrap_or(false);
                         if ui
                             .add_enabled(
-                                self.selected_ids.len() == 1,
-                                egui::Button::new("Extract Contents"),
+                                single_has_pc && self.powerclip_edit.is_none(),
+                                egui::Button::new("Edit Contents"),
                             )
+                            .clicked()
+                        {
+                            let cid = self.selected_ids[0];
+                            self.enter_powerclip_edit(cid);
+                            ui.close_menu();
+                        }
+                        if self.powerclip_edit.is_some()
+                            && ui.button("Finish Editing PowerClip (Esc)").clicked()
+                        {
+                            self.finish_powerclip_edit();
+                            ui.close_menu();
+                        }
+                        if ui
+                            .add_enabled(single_has_pc, egui::Button::new("Extract Contents"))
                             .clicked()
                         {
                             self.extract_selected_powerclip();
@@ -1949,6 +2414,12 @@ impl VectorDekorinApp {
                         self.insert_code.text = "VD-2026".to_string();
                         self.insert_code.error = None;
                         self.insert_code.open = true;
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Keyboard Shortcuts (F1)").clicked() {
+                        self.shortcuts_dialog_open = true;
                         ui.close_menu();
                     }
                 });
@@ -3849,6 +4320,159 @@ impl VectorDekorinApp {
             self.copy_props.open = false;
         }
     }
+
+    fn draw_shortcuts_dialog(&mut self, ctx: &egui::Context) {
+        if !self.shortcuts_dialog_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.shortcuts_dialog_open = false;
+            return;
+        }
+        let mut open = self.shortcuts_dialog_open;
+        let sections: &[(&str, &[(&str, &str)])] = &[
+            (
+                "File & Document Tabs",
+                &[
+                    ("Ctrl+N", "New Document / Presets"),
+                    ("Ctrl+O", "Open File (.vdek) in New Tab"),
+                    ("Ctrl+S / Ctrl+Shift+S", "Save / Save As"),
+                    ("Ctrl+I", "Import Asset (CDR, SVG, PNG, JPG)"),
+                    ("Ctrl+E", "Export Pro (SVG / PNG / PDF)"),
+                    ("Ctrl+P", "Print / Tiled Multi-A4"),
+                    ("Ctrl+Tab / Ctrl+Shift+Tab", "Switch Document Tab"),
+                    ("Ctrl+W", "Close Active Document Tab"),
+                ],
+            ),
+            (
+                "Tools (CorelDRAW Standard)",
+                &[
+                    ("Space", "Pick Tool (Select / Move / Resize)"),
+                    ("F10", "Shape Tool (Edit Nodes, Corners, Pie/Arc)"),
+                    ("Z", "Zoom Tool"),
+                    ("F5", "Freehand Drawing Tool"),
+                    ("F6", "Rectangle Tool"),
+                    ("F7", "Ellipse Tool"),
+                    ("Y", "Polygon / Star Tool"),
+                    ("F8", "Text Tool (Artistic & Paragraph)"),
+                    ("G", "Interactive Fill (Gradient) Tool"),
+                    ("X", "Eraser Tool"),
+                    ("F12", "Outline Pen Dialog"),
+                ],
+            ),
+            (
+                "Edit, Clipboard & Nudge",
+                &[
+                    ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
+                    ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste (works across Tabs)"),
+                    ("Ctrl+D", "Smart Duplicate (repeats offset & rotation)"),
+                    ("Ctrl+A", "Select All Objects"),
+                    ("Delete / Backspace", "Delete Selected"),
+                    ("Arrow Keys", "Nudge 1 mm (Shift+Arrow = 10 mm)"),
+                ],
+            ),
+            (
+                "Arrange, Align & Order",
+                &[
+                    ("Ctrl+Q", "Convert to Curves"),
+                    ("Ctrl+G / Ctrl+U", "Group / Ungroup"),
+                    ("Ctrl+K", "Break Contour / Shadow Apart"),
+                    ("L / R / T / B", "Align Left / Right / Top / Bottom"),
+                    ("C / E", "Align Center Horizontal / Vertical"),
+                    ("P", "Center to Page"),
+                    ("Shift+PgUp / Shift+PgDn", "Order: To Front / To Back"),
+                    ("Ctrl+PgUp / Ctrl+PgDn", "Order: Forward One / Back One"),
+                    ("Double-Click PowerClip", "Edit PowerClip Contents In-Place"),
+                    ("Esc", "Finish Edit PowerClip / Close Dialog"),
+                ],
+            ),
+            (
+                "View & Help",
+                &[
+                    ("F4", "Zoom to All Objects"),
+                    ("Shift+F4", "Zoom to Page"),
+                    ("Shift+F9", "Toggle Wireframe View"),
+                    ("F1", "Open Keyboard Shortcuts Reference"),
+                ],
+            ),
+        ];
+
+        egui::Window::new("Keyboard Shortcuts (CorelDRAW Reference)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .default_height(480.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.shortcuts_filter)
+                            .hint_text("Filter by key or action (e.g. F12, Align, PowerClip)...")
+                            .desired_width(340.0),
+                    );
+                    if !self.shortcuts_filter.is_empty() && ui.button("Clear").clicked() {
+                        self.shortcuts_filter.clear();
+                    }
+                });
+                ui.separator();
+                let needle = self.shortcuts_filter.trim().to_lowercase();
+                egui::ScrollArea::vertical()
+                    .max_height(390.0)
+                    .show(ui, |ui| {
+                        for (title, rows) in sections {
+                            let filtered: Vec<(&str, &str)> = rows
+                                .iter()
+                                .copied()
+                                .filter(|(k, d)| {
+                                    needle.is_empty()
+                                        || k.to_lowercase().contains(&needle)
+                                        || d.to_lowercase().contains(&needle)
+                                        || title.to_lowercase().contains(&needle)
+                                })
+                                .collect();
+                            if filtered.is_empty() {
+                                continue;
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(*title)
+                                    .strong()
+                                    .size(13.0)
+                                    .color(Color32::from_rgb(110, 210, 120)),
+                            );
+                            egui::Grid::new(format!("sc_grid_{}", title))
+                                .num_columns(2)
+                                .spacing([18.0, 4.0])
+                                .striped(true)
+                                .min_col_width(175.0)
+                                .show(ui, |ui| {
+                                    for (key, desc) in filtered {
+                                        ui.label(
+                                            egui::RichText::new(key)
+                                                .monospace()
+                                                .strong()
+                                                .color(Color32::from_rgb(230, 235, 245)),
+                                        );
+                                        ui.label(desc);
+                                        ui.end_row();
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Tip: On macOS, Cmd and Ctrl both work for shortcuts.")
+                            .small()
+                            .color(Color32::GRAY),
+                    );
+                });
+            });
+        self.shortcuts_dialog_open = open;
+    }
 }
 
 impl eframe::App for VectorDekorinApp {
@@ -3867,7 +4491,8 @@ impl eframe::App for VectorDekorinApp {
             || self.find_replace_color.open
             || self.outline_pen.open
             || self.insert_code.open
-            || self.copy_props.open;
+            || self.copy_props.open
+            || self.shortcuts_dialog_open;
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -3876,6 +4501,7 @@ impl eframe::App for VectorDekorinApp {
         self.draw_color_palette(ctx);
         self.draw_dockers(ctx);
         self.draw_bottom_bars(ctx);
+        self.draw_document_tabs(ctx);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::none())
@@ -3893,7 +4519,18 @@ impl eframe::App for VectorDekorinApp {
                 );
             });
 
+        // Consume pending PowerClip edit requests from canvas double-click or Object Properties docker
+        if let Some(cid) = self
+            .canvas
+            .pending_enter_powerclip
+            .take()
+            .or_else(|| self.transform_state.pending_enter_powerclip.take())
+        {
+            self.enter_powerclip_edit(cid);
+        }
+
         // Draw modals & canvas context menu AFTER CentralPanel so they always receive clicks cleanly on top
+        self.draw_powerclip_edit_bar(ctx);
         self.draw_context_menu(ctx);
         self.draw_toolbox_flyout(ctx);
         self.draw_export_dialog(ctx);
@@ -3902,6 +4539,7 @@ impl eframe::App for VectorDekorinApp {
         self.draw_outline_pen_dialog(ctx);
         self.draw_insert_code_dialog(ctx);
         self.draw_copy_props_dialog(ctx);
+        self.draw_shortcuts_dialog(ctx);
         match self
             .welcome_screen
             .show(ctx, &self.recent_files, autosave_path().exists())

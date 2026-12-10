@@ -575,10 +575,12 @@ pub fn create_blend(
     let fill_a = obj_a.style.fill.as_ref().map(|f| match f {
         FillStyle::Solid(c) => *c,
         FillStyle::Fountain(ff) => ff.start_color,
+        FillStyle::Pattern(pat) => pat.foreground,
     });
     let fill_b = obj_b.style.fill.as_ref().map(|f| match f {
         FillStyle::Solid(c) => *c,
         FillStyle::Fountain(ff) => ff.start_color,
+        FillStyle::Pattern(pat) => pat.foreground,
     });
 
     let mut children = Vec::with_capacity(steps);

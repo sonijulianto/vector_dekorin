@@ -579,6 +579,67 @@ fn write_svg_object(
             }
             format!("url(#{})", gid)
         }
+        Some(FillStyle::Pattern(pat)) => {
+            let pid = format!("pat_{}", *grad_idx);
+            *grad_idx += 1;
+            let s = pat.scale_mm.max(0.5);
+            let w = (s * pat.line_weight.clamp(0.05, 0.5)).max(0.15);
+            let fg = pat.foreground.to_hex();
+            let bg = pat.background.to_hex();
+            let body = match pat.kind {
+                crate::shape::PatternKind::DiagonalHatch => format!(
+                    r#"<rect width="{s:.2}" height="{s:.2}" fill="{bg}"/><path d="M 0 {s:.2} L {s:.2} 0 M -{h:.2} {h:.2} L {h:.2} -{h:.2} M {h:.2} {s2:.2} L {s2:.2} {h:.2}" stroke="{fg}" stroke-width="{w:.2}"/>"#,
+                    s = s,
+                    h = s * 0.5,
+                    s2 = s * 1.5,
+                    bg = bg,
+                    fg = fg,
+                    w = w
+                ),
+                crate::shape::PatternKind::CrossHatch => format!(
+                    r#"<rect width="{s:.2}" height="{s:.2}" fill="{bg}"/><path d="M 0 {s:.2} L {s:.2} 0 M 0 0 L {s:.2} {s:.2}" stroke="{fg}" stroke-width="{w:.2}"/>"#,
+                    s = s,
+                    bg = bg,
+                    fg = fg,
+                    w = w
+                ),
+                crate::shape::PatternKind::PolkaDots => format!(
+                    r#"<rect width="{s:.2}" height="{s:.2}" fill="{bg}"/><circle cx="{c:.2}" cy="{c:.2}" r="{r:.2}" fill="{fg}"/>"#,
+                    s = s,
+                    c = s * 0.5,
+                    r = (s * pat.line_weight.clamp(0.08, 0.45)).max(0.2),
+                    bg = bg,
+                    fg = fg
+                ),
+                crate::shape::PatternKind::Checkerboard => format!(
+                    r#"<rect width="{s:.2}" height="{s:.2}" fill="{bg}"/><rect x="0" y="0" width="{h:.2}" height="{h:.2}" fill="{fg}"/><rect x="{h:.2}" y="{h:.2}" width="{h:.2}" height="{h:.2}" fill="{fg}"/>"#,
+                    s = s,
+                    h = s * 0.5,
+                    bg = bg,
+                    fg = fg
+                ),
+                crate::shape::PatternKind::Grid => format!(
+                    r#"<rect width="{s:.2}" height="{s:.2}" fill="{bg}"/><path d="M {s:.2} 0 L 0 0 0 {s:.2}" fill="none" stroke="{fg}" stroke-width="{w:.2}"/>"#,
+                    s = s,
+                    bg = bg,
+                    fg = fg,
+                    w = w
+                ),
+                crate::shape::PatternKind::HorizontalStripes => format!(
+                    r#"<rect width="{s:.2}" height="{s:.2}" fill="{bg}"/><rect x="0" y="0" width="{s:.2}" height="{h:.2}" fill="{fg}"/>"#,
+                    s = s,
+                    h = (s * pat.line_weight.clamp(0.08, 0.48) * 2.0).min(s),
+                    bg = bg,
+                    fg = fg
+                ),
+            };
+            let _ = writeln!(
+                defs,
+                r#"    <pattern id="{}" width="{:.2}" height="{:.2}" patternUnits="userSpaceOnUse" patternTransform="rotate({:.1})">{}</pattern>"#,
+                pid, s, s, pat.angle_deg, body
+            );
+            format!("url(#{})", pid)
+        }
     };
 
     let (stroke_attr, stroke_w, extra_stroke_attrs) = match &obj.style.stroke {
@@ -816,6 +877,7 @@ pub(crate) fn write_pdf_object(
     let fill_color = obj.style.fill.as_ref().map(|f| match f {
         FillStyle::Solid(c) => *c,
         FillStyle::Fountain(ff) => ff.start_color,
+        FillStyle::Pattern(pat) => pat.background,
     });
     let stroke_style = obj.style.stroke.as_ref().filter(|s| s.width_mm > 0.0);
 

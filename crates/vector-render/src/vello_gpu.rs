@@ -9,7 +9,7 @@ use vello::{wgpu, AaConfig, RenderParams, Renderer, RendererOptions, Scene};
 use vector_core::{
     build_block_shadow_object, build_live_contour_objects, build_stroke_arrowheads, Color,
     ContourDirection, Document, FillStyle, FontEngine, FountainKind, GuidelineOrientation,
-    LineJoin, ShapeKind, StrokeStyle, VectorObject,
+    LineJoin, PatternKind, ShapeKind, StrokeStyle, VectorObject,
 };
 
 use crate::{VectorRenderer, ViewportTransform};
@@ -363,6 +363,103 @@ impl VelloGpuRenderer {
                         }
                     };
                     scene.fill(Fill::EvenOdd, obj_aff, &grad, None, &vpath);
+                }
+                FillStyle::Pattern(pat) => {
+                    let eff_op = opacity
+                        * obj
+                            .style
+                            .transparency
+                            .as_ref()
+                            .map(|ft| (ft.start_opacity + ft.end_opacity) * 0.5)
+                            .unwrap_or(1.0);
+                    let bg_col = to_vello_color(pat.background, eff_op);
+                    let fg_col = to_vello_color(pat.foreground, eff_op);
+                    scene.fill(Fill::EvenOdd, obj_aff, bg_col, None, &vpath);
+
+                    let s = pat.scale_mm.max(0.5);
+                    let w = (s * pat.line_weight.clamp(0.05, 0.5)).max(0.15);
+                    let cx = (bounds.x0 + bounds.x1) * 0.5;
+                    let cy = (bounds.y0 + bounds.y1) * 0.5;
+                    let diag = bounds.width().hypot(bounds.height()) * 0.6 + s * 2.0;
+                    let steps = ((diag / s).ceil() as i32).clamp(1, 80);
+                    let pat_aff = obj_aff
+                        * vello::kurbo::Affine::translate((cx, cy))
+                        * vello::kurbo::Affine::rotate(pat.angle_deg.to_radians());
+
+                    scene.push_clip_layer(Fill::EvenOdd, obj_aff, &vpath);
+                    let mut p = vello::kurbo::BezPath::new();
+                    let stroke = vello::kurbo::Stroke::new(w);
+                    match pat.kind {
+                        PatternKind::DiagonalHatch => {
+                            let span = steps as f64 * s;
+                            for k in -steps * 2..=steps * 2 {
+                                let off = k as f64 * s;
+                                p.move_to((-span, off - span));
+                                p.line_to((span, off + span));
+                            }
+                            scene.stroke(&stroke, pat_aff, fg_col, None, &p);
+                        }
+                        PatternKind::CrossHatch => {
+                            let span = steps as f64 * s;
+                            for k in -steps * 2..=steps * 2 {
+                                let off = k as f64 * s;
+                                p.move_to((-span, off - span));
+                                p.line_to((span, off + span));
+                                p.move_to((-span, off + span));
+                                p.line_to((span, off - span));
+                            }
+                            scene.stroke(&stroke, pat_aff, fg_col, None, &p);
+                        }
+                        PatternKind::PolkaDots => {
+                            let r = (s * pat.line_weight.clamp(0.08, 0.45)).max(0.2);
+                            for iy in -steps..=steps {
+                                for ix in -steps..=steps {
+                                    let circ = vello::kurbo::Circle::new(
+                                        (ix as f64 * s, iy as f64 * s),
+                                        r,
+                                    );
+                                    scene.fill(Fill::NonZero, pat_aff, fg_col, None, &circ);
+                                }
+                            }
+                        }
+                        PatternKind::Checkerboard => {
+                            let h = s * 0.5;
+                            for iy in -steps * 2..=steps * 2 {
+                                for ix in -steps * 2..=steps * 2 {
+                                    if (ix + iy).rem_euclid(2) == 0 {
+                                        let r = vello::kurbo::Rect::new(
+                                            ix as f64 * h,
+                                            iy as f64 * h,
+                                            (ix + 1) as f64 * h,
+                                            (iy + 1) as f64 * h,
+                                        );
+                                        scene.fill(Fill::NonZero, pat_aff, fg_col, None, &r);
+                                    }
+                                }
+                            }
+                        }
+                        PatternKind::Grid => {
+                            let span = steps as f64 * s;
+                            for k in -steps..=steps {
+                                let c = k as f64 * s;
+                                p.move_to((-span, c));
+                                p.line_to((span, c));
+                                p.move_to((c, -span));
+                                p.line_to((c, span));
+                            }
+                            scene.stroke(&stroke, pat_aff, fg_col, None, &p);
+                        }
+                        PatternKind::HorizontalStripes => {
+                            let span = steps as f64 * s;
+                            let h = (s * pat.line_weight.clamp(0.08, 0.48) * 2.0).min(s);
+                            for iy in -steps..=steps {
+                                let y = iy as f64 * s;
+                                let r = vello::kurbo::Rect::new(-span, y, span, y + h);
+                                scene.fill(Fill::NonZero, pat_aff, fg_col, None, &r);
+                            }
+                        }
+                    }
+                    scene.pop_layer();
                 }
             }
         }

@@ -72,6 +72,19 @@ codesign --force --deep --sign - "$APP_DIR"
 echo "==> Done! App bundle ready at:"
 echo "    $APP_DIR"
 
+if [[ "${1:-}" == "--dmg" ]]; then
+    DMG_STAGE="$ROOT_DIR/dist/dmg-stage"
+    DMG_OUT="$ROOT_DIR/dist/Vector-Dekorin-macOS-arm64.dmg"
+    echo "==> Creating DMG installer at ${DMG_OUT}..."
+    rm -rf "$DMG_STAGE" "$DMG_OUT"
+    mkdir -p "$DMG_STAGE"
+    cp -R "$APP_DIR" "$DMG_STAGE/"
+    ln -s /Applications "$DMG_STAGE/Applications"
+    hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_OUT"
+    rm -rf "$DMG_STAGE"
+    echo "==> DMG ready at: $DMG_OUT"
+fi
+
 if [[ "${1:-}" == "--install" ]]; then
     echo "==> Installing to /Applications/${APP_NAME}.app..."
     rm -rf "/Applications/${APP_NAME}.app"

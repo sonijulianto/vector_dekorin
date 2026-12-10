@@ -6,14 +6,14 @@ pub use vello_gpu::VelloGpuRenderer;
 
 use kurbo::{Affine, BezPath, PathEl, Point, Shape};
 use tiny_skia::{
-    Color as SkiaColor, FillRule, GradientStop, LinearGradient, Mask, Paint, PathBuilder, Pixmap,
-    PixmapPaint, PixmapRef, Point as SkiaPoint, RadialGradient, Shader, SpreadMode, Stroke,
-    Transform,
+    Color as SkiaColor, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint,
+    PathBuilder, Pattern as SkiaPattern, Pixmap, PixmapPaint, PixmapRef, Point as SkiaPoint,
+    RadialGradient, Shader, SpreadMode, Stroke, Transform,
 };
 use vector_core::{
     build_block_shadow_object, build_live_contour_objects, build_stroke_arrowheads, BitmapData,
     Color, ContourDirection, Document, FillStyle, FontEngine, FountainKind, FountainTransparency,
-    GuidelineOrientation, LineJoin, ShapeKind, StrokeStyle, VectorObject,
+    GuidelineOrientation, LineJoin, PatternFill, PatternKind, ShapeKind, StrokeStyle, VectorObject,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -452,9 +452,43 @@ impl TinySkiaRenderer {
                         paint.set_color(to_skia_color_with_opacity(ff.start_color, opacity));
                     }
                 }
+                FillStyle::Pattern(pat) => {
+                    let tile_px: u32 = 64;
+                    if let Some(tile) = render_pattern_tile_pixmap(pat, tile_px) {
+                        let scale = (pat.scale_mm.max(0.5) as f32) / (tile_px as f32);
+                        let pat_ts = Transform::from_scale(scale, scale)
+                            .post_rotate(pat.angle_deg as f32);
+                        let eff_op = opacity
+                            * obj
+                                .style
+                                .transparency
+                                .as_ref()
+                                .map(|ft| (ft.start_opacity + ft.end_opacity) * 0.5)
+                                .unwrap_or(1.0);
+                        let mut pat_paint = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        pat_paint.shader = SkiaPattern::new(
+                            tile.as_ref(),
+                            SpreadMode::Repeat,
+                            FilterQuality::Bilinear,
+                            eff_op.clamp(0.0, 1.0),
+                            pat_ts,
+                        );
+                        self.pixmap
+                            .fill_path(&skia_path, &pat_paint, FillRule::EvenOdd, obj_ts, mask);
+                    } else {
+                        paint.set_color(to_skia_color_with_opacity(pat.background, opacity));
+                        self.pixmap
+                            .fill_path(&skia_path, &paint, FillRule::EvenOdd, obj_ts, mask);
+                    }
+                }
             }
-            self.pixmap
-                .fill_path(&skia_path, &paint, FillRule::EvenOdd, obj_ts, mask);
+            if !matches!(fill, FillStyle::Pattern(_)) {
+                self.pixmap
+                    .fill_path(&skia_path, &paint, FillRule::EvenOdd, obj_ts, mask);
+            }
         }
 
         // 3. PowerClip Contents (clipped inside container's path)
@@ -838,6 +872,92 @@ fn box_blur_rgba(data: &mut [u8], w: usize, h: usize, radius: usize) {
             data[out + 3] = (sums[3] / d) as u8;
         }
     }
+}
+
+fn render_pattern_tile_pixmap(pat: &PatternFill, tile_px: u32) -> Option<Pixmap> {
+    let s = tile_px.max(8) as f32;
+    let mut pm = Pixmap::new(tile_px.max(8), tile_px.max(8))?;
+    pm.fill(to_skia_color_with_opacity(pat.background, 1.0));
+
+    let mut fg_paint = Paint {
+        anti_alias: true,
+        ..Default::default()
+    };
+    fg_paint.set_color(to_skia_color_with_opacity(pat.foreground, 1.0));
+
+    let w = (s * pat.line_weight.clamp(0.05, 0.5) as f32).max(1.2);
+    let mut stroke = Stroke::default();
+    stroke.width = w;
+
+    match pat.kind {
+        PatternKind::DiagonalHatch => {
+            let mut pb = PathBuilder::new();
+            let h = s * 0.5;
+            pb.move_to(0.0, s);
+            pb.line_to(s, 0.0);
+            pb.move_to(-h, h);
+            pb.line_to(h, -h);
+            pb.move_to(h, s + h);
+            pb.line_to(s + h, h);
+            if let Some(p) = pb.finish() {
+                pm.stroke_path(&p, &fg_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        PatternKind::CrossHatch => {
+            let mut pb = PathBuilder::new();
+            let h = s * 0.5;
+            pb.move_to(0.0, s);
+            pb.line_to(s, 0.0);
+            pb.move_to(-h, h);
+            pb.line_to(h, -h);
+            pb.move_to(h, s + h);
+            pb.line_to(s + h, h);
+            pb.move_to(0.0, 0.0);
+            pb.line_to(s, s);
+            pb.move_to(-h, h);
+            pb.line_to(h, s + h);
+            pb.move_to(h, -h);
+            pb.line_to(s + h, h);
+            if let Some(p) = pb.finish() {
+                pm.stroke_path(&p, &fg_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        PatternKind::PolkaDots => {
+            let r = (s * pat.line_weight.clamp(0.08, 0.45) as f32).max(1.5);
+            if let Some(p) = PathBuilder::from_circle(s * 0.5, s * 0.5, r) {
+                pm.fill_path(&p, &fg_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        PatternKind::Checkerboard => {
+            let h = s * 0.5;
+            if let Some(r1) = tiny_skia::Rect::from_xywh(0.0, 0.0, h, h) {
+                let p = PathBuilder::from_rect(r1);
+                pm.fill_path(&p, &fg_paint, FillRule::Winding, Transform::identity(), None);
+            }
+            if let Some(r2) = tiny_skia::Rect::from_xywh(h, h, h, h) {
+                let p = PathBuilder::from_rect(r2);
+                pm.fill_path(&p, &fg_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+        PatternKind::Grid => {
+            let mut pb = PathBuilder::new();
+            pb.move_to(0.0, w * 0.5);
+            pb.line_to(s, w * 0.5);
+            pb.move_to(w * 0.5, 0.0);
+            pb.line_to(w * 0.5, s);
+            if let Some(p) = pb.finish() {
+                pm.stroke_path(&p, &fg_paint, &stroke, Transform::identity(), None);
+            }
+        }
+        PatternKind::HorizontalStripes => {
+            let h = (s * pat.line_weight.clamp(0.08, 0.48) as f32 * 2.0).min(s);
+            if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, s, h) {
+                let p = PathBuilder::from_rect(r);
+                pm.fill_path(&p, &fg_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+    Some(pm)
 }
 
 fn bez_to_skia_path(bez: &BezPath) -> Option<tiny_skia::Path> {

@@ -39,8 +39,8 @@ pub use print::{
 pub use shape::{
     build_stroke_arrowheads, ArrowheadStyle, BitmapData, BlockShadow, ColorStop, ContourCorner,
     ContourDirection, ContourEffect, CornerStyle, DropShadow, EllipseMode, FillStyle,
-    FountainFill, FountainKind, FountainTransparency, LineCap, LineJoin, ShapeKind, StrokeStyle,
-    Style, TextAlign, TextData, TextOnPath, VectorObject,
+    FountainFill, FountainKind, FountainTransparency, LineCap, LineJoin, PatternFill, PatternKind,
+    ShapeKind, StrokeStyle, Style, TextAlign, TextData, TextOnPath, VectorObject,
 };
 pub use shaping::{
     apply_shaping, crop_active_page, erase_stroke_active_page, knife_cut_active_page,
@@ -644,5 +644,43 @@ mod tests {
 
         apply_bitmap_effect(&mut bd, BitmapAdjustOp::Blur { radius: 1 });
         assert_eq!(bd.rgba.len(), 16);
+    }
+
+    #[test]
+    fn pattern_fill_roundtrip_color_replace_and_svg_export_work() {
+        let mut doc = Document::default();
+        let mut rect = VectorObject::new(
+            "Pattern Box",
+            ShapeKind::Rectangle {
+                width: 60.0,
+                height: 40.0,
+                corner_radius: 0.0,
+                corner_style: CornerStyle::Round,
+            },
+            100.0,
+            100.0,
+        );
+        rect.style.fill = Some(FillStyle::Pattern(PatternFill {
+            kind: PatternKind::PolkaDots,
+            foreground: Color::RED,
+            background: Color::WHITE,
+            scale_mm: 8.0,
+            angle_deg: 30.0,
+            line_weight: 0.25,
+        }));
+        doc.active_layer_mut().objects.push(rect);
+
+        let json = doc.to_vdek_json().expect("serialize");
+        let mut loaded = Document::from_vdek_json(&json).expect("deserialize");
+        let colors = collect_document_colors(&loaded);
+        assert!(colors.contains(&Color::RED));
+        assert!(colors.contains(&Color::WHITE));
+
+        let replaced = replace_document_color(&mut loaded, Color::RED, Color::BLUE, true, false);
+        assert_eq!(replaced, 1);
+
+        let svg = export_svg(&loaded, &FontEngine::default());
+        assert!(svg.contains("<pattern "));
+        assert!(svg.contains("url(#pat_"));
     }
 }

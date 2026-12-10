@@ -626,6 +626,10 @@ fn collect_object_colors_rec(obj: &VectorObject, out: &mut Vec<crate::color::Col
                     push_unique(st.color);
                 }
             }
+            crate::shape::FillStyle::Pattern(pat) => {
+                push_unique(pat.foreground);
+                push_unique(pat.background);
+            }
         }
     }
     if let Some(ref st) = obj.style.stroke {
@@ -694,6 +698,22 @@ fn replace_object_color_rec(
                             st.color = crate::color::Color::rgba(to.r, to.g, to.b, st.color.a);
                             hit = true;
                         }
+                    }
+                    if hit {
+                        count += 1;
+                    }
+                }
+                crate::shape::FillStyle::Pattern(pat) => {
+                    let mut hit = false;
+                    if same_rgb(pat.foreground, from) {
+                        pat.foreground =
+                            crate::color::Color::rgba(to.r, to.g, to.b, pat.foreground.a);
+                        hit = true;
+                    }
+                    if same_rgb(pat.background, from) {
+                        pat.background =
+                            crate::color::Color::rgba(to.r, to.g, to.b, pat.background.a);
+                        hit = true;
                     }
                     if hit {
                         count += 1;

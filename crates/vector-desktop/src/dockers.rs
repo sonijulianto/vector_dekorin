@@ -9,8 +9,8 @@ use vector_core::{
     trace_bitmap_object, AlignMode, ArrowheadStyle, BitmapAdjustOp, BlockShadow, Color,
     ContourCorner, ContourDirection, ContourEffect, CornerStyle, DistributeMode, Document,
     DropShadow, EllipseMode, EnvelopePreset, FillStyle, FontEngine, FountainFill, FountainKind,
-    FountainTransparency, History, Layer, LineCap, LineJoin, Node, ShapeKind, SubPath, TextAlign,
-    TraceMode, TransformRepeatOp, VectorObject, VectorPath,
+    FountainTransparency, History, Layer, LineCap, LineJoin, Node, PatternFill, PatternKind,
+    ShapeKind, SubPath, TextAlign, TraceMode, TransformRepeatOp, VectorObject, VectorPath,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +149,7 @@ pub struct TransformDockerState {
     pub bmp_contrast: f32,
     pub bmp_saturation: f32,
     pub bmp_blur_radius: usize,
+    pub pending_enter_powerclip: Option<Uuid>,
 }
 
 impl Default for TransformDockerState {
@@ -180,6 +181,7 @@ impl Default for TransformDockerState {
             bmp_contrast: 0.0,
             bmp_saturation: 0.0,
             bmp_blur_radius: 3,
+            pending_enter_powerclip: None,
         }
     }
 }
@@ -848,6 +850,7 @@ impl<'a> DockerContext<'a> {
                         ..
                     }))
                 );
+                let is_pattern = matches!(obj.style.fill, Some(FillStyle::Pattern(_)));
 
                 if ui.selectable_label(is_none, "None").clicked() && !is_none {
                     let prev = self.doc.clone();
@@ -894,6 +897,17 @@ impl<'a> DockerContext<'a> {
                         }));
                     }
                     self.history.push_snapshot("Radial Fountain Fill", prev);
+                }
+                if ui.selectable_label(is_pattern, "Pattern").clicked() && !is_pattern {
+                    let prev = self.doc.clone();
+                    if let Some(t) = self.doc.find_object_mut(id) {
+                        let fg = t.style.solid_color().unwrap_or(Color::rgb(0, 114, 188));
+                        t.style.fill = Some(FillStyle::Pattern(PatternFill {
+                            foreground: fg,
+                            ..PatternFill::default()
+                        }));
+                    }
+                    self.history.push_snapshot("Pattern Fill", prev);
                 }
             });
 
@@ -1092,6 +1106,77 @@ impl<'a> DockerContext<'a> {
                         t.style.fill = Some(FillStyle::Fountain(ff));
                     }
                     self.history.push_snapshot("Edit Fountain Fill", prev);
+                }
+            }
+
+            if let Some(FillStyle::Pattern(mut pat)) = obj.style.fill.clone() {
+                let mut changed = false;
+                ui.horizontal(|ui| {
+                    ui.label("Pattern:");
+                    egui::ComboBox::from_id_salt("pattern_kind_combo")
+                        .selected_text(pat.kind.label())
+                        .width(140.0)
+                        .show_ui(ui, |ui| {
+                            for pk in PatternKind::ALL {
+                                if ui.selectable_value(&mut pat.kind, pk, pk.label()).changed() {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    let mut fg = [pat.foreground.r, pat.foreground.g, pat.foreground.b];
+                    let mut bg = [pat.background.r, pat.background.g, pat.background.b];
+                    ui.label("FG:");
+                    if ui.color_edit_button_srgb(&mut fg).changed() {
+                        pat.foreground = Color::rgba(fg[0], fg[1], fg[2], pat.foreground.a);
+                        changed = true;
+                    }
+                    ui.label("BG:");
+                    if ui.color_edit_button_srgb(&mut bg).changed() {
+                        pat.background = Color::rgba(bg[0], bg[1], bg[2], pat.background.a);
+                        changed = true;
+                    }
+                    if ui.small_button("Swap").clicked() {
+                        std::mem::swap(&mut pat.foreground, &mut pat.background);
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Scale:");
+                    if ui
+                        .add(egui::Slider::new(&mut pat.scale_mm, 1.5..=40.0).suffix(" mm"))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Angle:");
+                    if ui
+                        .add(egui::Slider::new(&mut pat.angle_deg, -180.0..=180.0).suffix(" deg"))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Weight:");
+                    let mut w_pct = (pat.line_weight * 100.0).round();
+                    if ui
+                        .add(egui::Slider::new(&mut w_pct, 8.0..=45.0).suffix("%"))
+                        .changed()
+                    {
+                        pat.line_weight = (w_pct / 100.0).clamp(0.08, 0.45);
+                        changed = true;
+                    }
+                });
+                if changed {
+                    let prev = self.doc.clone();
+                    if let Some(t) = self.doc.find_object_mut(id) {
+                        t.style.fill = Some(FillStyle::Pattern(pat));
+                    }
+                    self.history.push_snapshot("Edit Pattern Fill", prev);
                 }
             }
 
@@ -1626,14 +1711,23 @@ impl<'a> DockerContext<'a> {
                     ))
                     .strong(),
                 );
-                if ui.button("Extract Contents").clicked() {
-                    let prev = self.doc.clone();
-                    let extracted = extract_powerclip(self.doc, id);
-                    if !extracted.is_empty() {
-                        self.history.push_snapshot("Extract PowerClip", prev);
-                        *self.selected_ids = extracted;
+                ui.horizontal(|ui| {
+                    if ui
+                        .button("Edit Contents")
+                        .on_hover_text("Edit objek di dalam PowerClip langsung di tempat")
+                        .clicked()
+                    {
+                        self.transform_state.pending_enter_powerclip = Some(id);
                     }
-                }
+                    if ui.button("Extract Contents").clicked() {
+                        let prev = self.doc.clone();
+                        let extracted = extract_powerclip(self.doc, id);
+                        if !extracted.is_empty() {
+                            self.history.push_snapshot("Extract PowerClip", prev);
+                            *self.selected_ids = extracted;
+                        }
+                    }
+                });
             }
 
             if let ShapeKind::Polygon {
