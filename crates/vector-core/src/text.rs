@@ -182,6 +182,10 @@ impl FontEngine {
                     }
                     return;
                 }
+                ShapeKind::Text(ref mut td) if td.frame_width_mm.is_some() => {
+                    td.frame_width_mm = Some(new_w.max(10.0));
+                    return;
+                }
                 _ => {}
             }
         }
@@ -507,28 +511,71 @@ impl FontEngine {
             let line_height = td.font_size_mm * td.line_height.clamp(0.5, 4.0);
             let tracking = td.letter_spacing_mm;
 
-            let lines: Vec<&str> = td.content.split('\n').collect();
-            let line_widths: Vec<f64> = lines
-                .iter()
-                .map(|line| {
-                    let mut w = 0.0;
-                    let chars: Vec<char> = line.chars().collect();
-                    for (idx, &ch) in chars.iter().enumerate() {
-                        let adv = if let Some(gid) = face.glyph_index(ch) {
-                            face.glyph_hor_advance(gid).unwrap_or((upem * 0.5) as u16) as f64
-                                * scale
+            let measure_str = |s: &str| -> f64 {
+                let mut w = 0.0;
+                let chars: Vec<char> = s.chars().collect();
+                for (idx, &ch) in chars.iter().enumerate() {
+                    let adv = if let Some(gid) = face.glyph_index(ch) {
+                        face.glyph_hor_advance(gid).unwrap_or((upem * 0.5) as u16) as f64 * scale
+                    } else {
+                        td.font_size_mm * 0.4
+                    };
+                    w += adv;
+                    if idx + 1 < chars.len() {
+                        w += tracking;
+                    }
+                }
+                w
+            };
+
+            let lines: Vec<String> = if let Some(frame_w) = td.frame_width_mm {
+                let limit = frame_w.max(10.0);
+                let mut wrapped: Vec<String> = Vec::new();
+                for para in td.content.split('\n') {
+                    if para.is_empty() {
+                        wrapped.push(String::new());
+                        continue;
+                    }
+                    let mut cur_line = String::new();
+                    for word in para.split_whitespace() {
+                        let cand = if cur_line.is_empty() {
+                            word.to_string()
                         } else {
-                            td.font_size_mm * 0.4
+                            format!("{} {}", cur_line, word)
                         };
-                        w += adv;
-                        if idx + 1 < chars.len() {
-                            w += tracking;
+                        if !cur_line.is_empty() && measure_str(&cand) > limit {
+                            wrapped.push(std::mem::take(&mut cur_line));
+                            if measure_str(word) > limit {
+                                // Long single word: break by character
+                                let mut chunk = String::new();
+                                for ch in word.chars() {
+                                    let mut next = chunk.clone();
+                                    next.push(ch);
+                                    if !chunk.is_empty() && measure_str(&next) > limit {
+                                        wrapped.push(std::mem::take(&mut chunk));
+                                    }
+                                    chunk.push(ch);
+                                }
+                                cur_line = chunk;
+                            } else {
+                                cur_line = word.to_string();
+                            }
+                        } else {
+                            cur_line = cand;
                         }
                     }
-                    w
-                })
-                .collect();
-            let max_w = line_widths.iter().copied().fold(0.0_f64, f64::max);
+                    wrapped.push(cur_line);
+                }
+                wrapped
+            } else {
+                td.content.split('\n').map(|s| s.to_string()).collect()
+            };
+
+            let line_widths: Vec<f64> = lines.iter().map(|l| measure_str(l)).collect();
+            let max_w = td
+                .frame_width_mm
+                .map(|fw| fw.max(10.0))
+                .unwrap_or_else(|| line_widths.iter().copied().fold(0.0_f64, f64::max));
 
             let mut builder = KurboOutlineBuilder {
                 path: BezPath::new(),

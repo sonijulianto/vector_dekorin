@@ -2,10 +2,12 @@ use egui::{Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, TextureHandle, T
 use kurbo::{Affine, Point, Shape};
 use uuid::Uuid;
 use vector_core::{
-    crop_active_page, simplify_freehand_to_path, smart_fill_at, Color, ColorStop, ContourDirection,
-    Document, EllipseMode, FillStyle, FontEngine, FountainFill, FountainKind, FountainTransparency,
+    build_calligraphic_stroke_path, build_parallel_dimension_object, build_table_object,
+    crop_active_page, erase_stroke_active_page, knife_cut_active_page, simplify_freehand_to_path,
+    smart_fill_at, virtual_segment_delete_at, Color, ColorStop, ContourDirection, Document,
+    EllipseMode, FillStyle, FontEngine, FountainFill, FountainKind, FountainTransparency,
     Guideline, GuidelineOrientation, History, Node, NodeKind, ShapeKind, StrokeStyle, SubPath,
-    TextData, VectorObject, VectorPath,
+    TextData, Unit, VectorObject, VectorPath,
 };
 use vector_render::{HybridRenderer, VectorRenderer, ViewportTransform};
 
@@ -152,6 +154,9 @@ pub enum DragAction {
     Freehand {
         points: Vec<Point>,
     },
+    Calligraphic {
+        points: Vec<Point>,
+    },
     InteractiveGradient {
         id: Uuid,
         kind: GradientDragKind,
@@ -175,6 +180,21 @@ pub enum DragAction {
     CropBox {
         start_mm: Point,
         current_mm: Point,
+    },
+    KnifeLine {
+        start_mm: Point,
+        current_mm: Point,
+    },
+    DimensionLine {
+        start_mm: Point,
+        current_mm: Point,
+    },
+    CreateTextFrame {
+        start_mm: Point,
+        current_mm: Point,
+    },
+    EraseStroke {
+        points: Vec<Point>,
     },
     ResizeMulti {
         handle: HandleKind,
@@ -214,6 +234,12 @@ pub struct CanvasState {
     pub smart_fill_color: Color,
     pub smart_fill_outline: Option<Color>,
     pub crop_rect_mm: Option<kurbo::Rect>,
+    pub eraser_radius_mm: f64,
+    pub calligraphy_nib_mm: f64,
+    pub calligraphy_angle_deg: f64,
+    pub calligraphy_color: Color,
+    pub table_cols: usize,
+    pub table_rows: usize,
     pub context_menu_pos: Option<Pos2>,
     pub active_smart_guides: Vec<SmartGuideLine>,
     pub last_frame_rgba: Vec<u8>,
@@ -246,6 +272,12 @@ impl Default for CanvasState {
             smart_fill_color: Color::rgb(0, 174, 239),
             smart_fill_outline: Some(Color::BLACK),
             crop_rect_mm: None,
+            eraser_radius_mm: 5.0,
+            calligraphy_nib_mm: 6.0,
+            calligraphy_angle_deg: 45.0,
+            calligraphy_color: Color::BLACK,
+            table_cols: 4,
+            table_rows: 3,
             context_menu_pos: None,
             active_smart_guides: Vec::new(),
             last_frame_rgba: Vec::new(),
@@ -520,7 +552,7 @@ impl CanvasState {
 
         let Some(pos) = pointer_pos else {
             if primary_released {
-                self.finish_drag(doc, history, selected_ids, active_tool, alt);
+                self.finish_drag(doc, history, selected_ids, active_tool, alt, fonts);
             }
             return;
         };
@@ -576,6 +608,23 @@ impl CanvasState {
                         current_mm: world_pt,
                     });
                 }
+                ToolKind::Knife => {
+                    self.drag = Some(DragAction::KnifeLine {
+                        start_mm: world_pt,
+                        current_mm: world_pt,
+                    });
+                }
+                ToolKind::Eraser => {
+                    self.drag = Some(DragAction::EraseStroke {
+                        points: vec![world_pt],
+                    });
+                }
+                ToolKind::VirtualSegmentDelete => {
+                    let prev = doc.clone();
+                    if virtual_segment_delete_at(doc, fonts, world_pt, tol_mm * 1.4) {
+                        history.push_snapshot("Virtual Segment Delete", prev);
+                    }
+                }
                 ToolKind::SmartFill => {
                     if let Some(obj) = smart_fill_at(
                         doc,
@@ -596,15 +645,26 @@ impl CanvasState {
                     self.viewport.center_mm = (world_pt.x, world_pt.y);
                     self.viewport.px_per_mm = (self.viewport.px_per_mm * factor).clamp(0.15, 60.0);
                 }
-                ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Polygon => {
+                ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Polygon | ToolKind::Table => {
                     self.drag = Some(DragAction::CreateShape {
                         kind: *active_tool,
                         start_mm: world_pt,
                         current_mm: world_pt,
                     });
                 }
+                ToolKind::Dimension => {
+                    self.drag = Some(DragAction::DimensionLine {
+                        start_mm: world_pt,
+                        current_mm: world_pt,
+                    });
+                }
                 ToolKind::Freehand => {
                     self.drag = Some(DragAction::Freehand {
+                        points: vec![world_pt],
+                    });
+                }
+                ToolKind::CalligraphicPen => {
+                    self.drag = Some(DragAction::Calligraphic {
                         points: vec![world_pt],
                     });
                 }
@@ -688,34 +748,10 @@ impl CanvasState {
                             }
                         }
                     }
-                    let count = doc.active_layer_mut().objects.len() + 1;
-                    let mut obj = VectorObject::new(
-                        format!("Text {}", count),
-                        ShapeKind::Text(TextData {
-                            content: "Vector Dekorin".to_string(),
-                            font_family: fonts.default_family(),
-                            font_size_mm: 18.0,
-                            bold: false,
-                            italic: false,
-                            align: vector_core::TextAlign::Left,
-                            line_height: 1.2,
-                            letter_spacing_mm: 0.0,
-                            on_path: None,
-                        }),
-                        world_pt.x,
-                        world_pt.y,
-                    );
-                    obj.style.fill = Some(FillStyle::Solid(Color::BLACK));
-                    obj.style.stroke = None;
-                    let id = obj.id;
-                    let prev = doc.clone();
-                    doc.active_layer_mut().objects.push(obj);
-                    history.push_snapshot("Create Text", prev);
-                    *selected_ids = vec![id];
-                    *active_tool = ToolKind::Pick;
-                    self.pick_mode = PickMode::Resize;
-                    self.editing_text_id = Some(id);
-                    self.focus_text_editor = true;
+                    self.drag = Some(DragAction::CreateTextFrame {
+                        start_mm: world_pt,
+                        current_mm: world_pt,
+                    });
                 }
                 ToolKind::Shape => {
                     self.handle_shape_tool_press(
@@ -915,6 +951,20 @@ impl CanvasState {
                 }) => {
                     *current_mm = world_pt;
                     self.crop_rect_mm = Some(kurbo::Rect::from_points(*start_mm, *current_mm));
+                }
+                Some(DragAction::KnifeLine { current_mm, .. })
+                | Some(DragAction::DimensionLine { current_mm, .. })
+                | Some(DragAction::CreateTextFrame { current_mm, .. }) => {
+                    *current_mm = world_pt;
+                }
+                Some(DragAction::EraseStroke { points }) => {
+                    if points
+                        .last()
+                        .map(|p| p.distance(world_pt) > 0.8)
+                        .unwrap_or(true)
+                    {
+                        points.push(world_pt);
+                    }
                 }
                 Some(DragAction::ResizeMulti {
                     handle,
@@ -1181,7 +1231,8 @@ impl CanvasState {
                         }
                     }
                 }
-                Some(DragAction::Freehand { points }) => {
+                Some(DragAction::Freehand { points })
+                | Some(DragAction::Calligraphic { points }) => {
                     if points
                         .last()
                         .map(|p| p.distance(world_pt) > 0.8)
@@ -1446,7 +1497,7 @@ impl CanvasState {
                     draft.dragging_handle = false;
                 }
             }
-            self.finish_drag(doc, history, selected_ids, active_tool, alt);
+            self.finish_drag(doc, history, selected_ids, active_tool, alt, fonts);
         }
     }
 
@@ -1863,6 +1914,7 @@ impl CanvasState {
         selected_ids: &mut Vec<Uuid>,
         active_tool: &mut ToolKind,
         alt_held: bool,
+        fonts: &FontEngine,
     ) {
         self.active_smart_guides.clear();
         let Some(drag) = self.drag.take() else {
@@ -1906,6 +1958,14 @@ impl CanvasState {
                                 sides: self.polygon_sides,
                                 inner_ratio: self.polygon_inner_ratio,
                             },
+                            cx,
+                            cy,
+                        ),
+                        ToolKind::Table => build_table_object(
+                            self.table_cols,
+                            self.table_rows,
+                            w,
+                            h,
                             cx,
                             cy,
                         ),
@@ -1953,6 +2013,131 @@ impl CanvasState {
                     pos_mm,
                 });
                 history.push_snapshot("Add Guideline", prev);
+            }
+            DragAction::KnifeLine {
+                start_mm,
+                current_mm,
+            } => {
+                let prev = doc.clone();
+                let parts = knife_cut_active_page(doc, fonts, selected_ids, start_mm, current_mm);
+                if !parts.is_empty() {
+                    history.push_snapshot("Knife Cut", prev);
+                    *selected_ids = parts;
+                }
+            }
+            DragAction::DimensionLine {
+                start_mm,
+                current_mm,
+            } => {
+                if let Some(dim_obj) = build_parallel_dimension_object(
+                    start_mm,
+                    current_mm,
+                    doc.unit,
+                    &fonts.default_family(),
+                ) {
+                    let id = dim_obj.id;
+                    let prev = doc.clone();
+                    doc.active_layer_mut().objects.push(dim_obj);
+                    history.push_snapshot("Add Dimension", prev);
+                    *selected_ids = vec![id];
+                }
+            }
+            DragAction::CreateTextFrame {
+                start_mm,
+                current_mm,
+            } => {
+                let w = (current_mm.x - start_mm.x).abs();
+                let h = (current_mm.y - start_mm.y).abs();
+                let is_paragraph = w >= 12.0 && h >= 6.0;
+                let (cx, cy, name, td) = if is_paragraph {
+                    let count = doc.active_layer_mut().objects.len() + 1;
+                    (
+                        (start_mm.x + current_mm.x) * 0.5,
+                        (start_mm.y + current_mm.y) * 0.5,
+                        format!("Paragraph {}", count),
+                        TextData {
+                            content: "Paragraph text wraps automatically inside this frame. Double-click to edit."
+                                .to_string(),
+                            font_family: fonts.default_family(),
+                            font_size_mm: 5.5,
+                            bold: false,
+                            italic: false,
+                            align: vector_core::TextAlign::Left,
+                            line_height: 1.25,
+                            letter_spacing_mm: 0.0,
+                            frame_width_mm: Some(w),
+                            on_path: None,
+                        },
+                    )
+                } else {
+                    let count = doc.active_layer_mut().objects.len() + 1;
+                    (
+                        start_mm.x,
+                        start_mm.y,
+                        format!("Text {}", count),
+                        TextData {
+                            content: "Vector Dekorin".to_string(),
+                            font_family: fonts.default_family(),
+                            font_size_mm: 18.0,
+                            bold: false,
+                            italic: false,
+                            align: vector_core::TextAlign::Left,
+                            line_height: 1.2,
+                            letter_spacing_mm: 0.0,
+                            frame_width_mm: None,
+                            on_path: None,
+                        },
+                    )
+                };
+                let mut obj = VectorObject::new(name, ShapeKind::Text(td), cx, cy);
+                obj.style.fill = Some(FillStyle::Solid(Color::BLACK));
+                obj.style.stroke = None;
+                let id = obj.id;
+                let prev = doc.clone();
+                doc.active_layer_mut().objects.push(obj);
+                history.push_snapshot(
+                    if is_paragraph {
+                        "Create Paragraph Text"
+                    } else {
+                        "Create Text"
+                    },
+                    prev,
+                );
+                *selected_ids = vec![id];
+                *active_tool = ToolKind::Pick;
+                self.pick_mode = PickMode::Resize;
+                self.editing_text_id = Some(id);
+                self.focus_text_editor = true;
+            }
+            DragAction::EraseStroke { points } => {
+                let prev = doc.clone();
+                if erase_stroke_active_page(doc, fonts, selected_ids, &points, self.eraser_radius_mm)
+                {
+                    history.push_snapshot("Erase", prev);
+                    selected_ids.clear();
+                }
+            }
+            DragAction::Calligraphic { points } => {
+                if let Some((vp, center)) = build_calligraphic_stroke_path(
+                    &points,
+                    self.calligraphy_nib_mm,
+                    self.calligraphy_angle_deg,
+                ) {
+                    let count = doc.active_layer_mut().objects.len() + 1;
+                    let mut obj = VectorObject::new(
+                        format!("Calligraphy {}", count),
+                        ShapeKind::Path(vp),
+                        center.x,
+                        center.y,
+                    );
+                    obj.style.fill = Some(FillStyle::Solid(self.calligraphy_color));
+                    obj.style.stroke = None;
+                    let id = obj.id;
+                    let prev = doc.clone();
+                    doc.active_layer_mut().objects.push(obj);
+                    history.push_snapshot("Calligraphic Stroke", prev);
+                    *selected_ids = vec![id];
+                }
             }
             DragAction::Freehand { points } => {
                 if let Some((vp, center)) = simplify_freehand_to_path(&points, 0.8) {
@@ -2050,6 +2235,24 @@ impl CanvasState {
             let (sx, sy) = self.viewport.world_to_screen(pt);
             rect.min + Vec2::new(sx, sy)
         };
+
+        // Eraser Tool live brush cursor overlay
+        if active_tool == ToolKind::Eraser {
+            if let Some(local) = self.hover_local_px {
+                let r_px = (self.eraser_radius_mm as f32 * self.viewport.px_per_mm).max(3.0);
+                let center = rect.min + local;
+                painter.circle_filled(
+                    center,
+                    r_px,
+                    Color32::from_rgba_unmultiplied(240, 128, 150, 45),
+                );
+                painter.circle_stroke(
+                    center,
+                    r_px,
+                    Stroke::new(1.2_f32, Color32::from_rgb(240, 128, 150)),
+                );
+            }
+        }
 
         // Crop Tool overlay (dimmed exterior + crisp crop frame)
         if active_tool == ToolKind::Crop {
@@ -2227,6 +2430,20 @@ impl CanvasState {
                     ToolKind::Rectangle => {
                         painter.rect_stroke(r, 0.0, stroke);
                     }
+                    ToolKind::Table => {
+                        painter.rect_stroke(r, 0.0, stroke);
+                        let cols = self.table_cols.max(1);
+                        let rows = self.table_rows.max(1);
+                        let g = Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(76, 175, 80, 170));
+                        for c in 1..cols {
+                            let x = r.min.x + r.width() * (c as f32 / cols as f32);
+                            painter.line_segment([Pos2::new(x, r.min.y), Pos2::new(x, r.max.y)], g);
+                        }
+                        for row in 1..rows {
+                            let y = r.min.y + r.height() * (row as f32 / rows as f32);
+                            painter.line_segment([Pos2::new(r.min.x, y), Pos2::new(r.max.x, y)], g);
+                        }
+                    }
                     ToolKind::Ellipse => {
                         let steps = 48;
                         let c = r.center();
@@ -2284,12 +2501,87 @@ impl CanvasState {
                     }
                 }
             }
-            Some(DragAction::Freehand { points }) => {
+            Some(DragAction::Freehand { points })
+            | Some(DragAction::Calligraphic { points }) => {
                 if points.len() >= 2 {
                     let pts: Vec<Pos2> = points.iter().map(|&p| to_pos(p)).collect();
                     painter.add(egui::Shape::line(
                         pts,
                         Stroke::new(1.5_f32, Color32::from_rgb(76, 175, 80)),
+                    ));
+                }
+            }
+            Some(DragAction::KnifeLine {
+                start_mm,
+                current_mm,
+            }) => {
+                let p0 = to_pos(*start_mm);
+                let p1 = to_pos(*current_mm);
+                painter.line_segment(
+                    [p0, p1],
+                    Stroke::new(2.0_f32, Color32::from_rgb(244, 67, 54)),
+                );
+                painter.circle_filled(p0, 3.5, Color32::from_rgb(244, 67, 54));
+                painter.circle_filled(p1, 3.5, Color32::from_rgb(244, 67, 54));
+            }
+            Some(DragAction::DimensionLine {
+                start_mm,
+                current_mm,
+            }) => {
+                let p0 = to_pos(*start_mm);
+                let p1 = to_pos(*current_mm);
+                let col = Color32::from_rgb(0, 195, 255);
+                painter.line_segment([p0, p1], Stroke::new(1.5_f32, col));
+                painter.circle_filled(p0, 3.0, col);
+                painter.circle_filled(p1, 3.0, col);
+                let dist_mm = start_mm.distance(*current_mm);
+                let label = match doc.unit {
+                    Unit::Millimeters => format!("{:.1} mm", dist_mm),
+                    Unit::Centimeters => format!("{:.2} cm", dist_mm / 10.0),
+                    Unit::Pixels => format!("{:.0} px", dist_mm * 96.0 / 25.4),
+                };
+                let mid = Pos2::new((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5 - 14.0);
+                let bg = Rect::from_center_size(mid, Vec2::new(72.0, 18.0));
+                painter.rect_filled(bg, 3.0, Color32::from_rgba_unmultiplied(24, 26, 32, 230));
+                painter.text(
+                    mid,
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(10.5),
+                    Color32::WHITE,
+                );
+            }
+            Some(DragAction::CreateTextFrame {
+                start_mm,
+                current_mm,
+            }) => {
+                let r = Rect::from_two_pos(to_pos(*start_mm), to_pos(*current_mm));
+                if r.width() > 6.0 || r.height() > 6.0 {
+                    painter.rect_filled(
+                        r,
+                        0.0,
+                        Color32::from_rgba_unmultiplied(100, 181, 246, 25),
+                    );
+                    painter.rect_stroke(r, 0.0, Stroke::new(1.3_f32, Color32::from_rgb(100, 181, 246)));
+                    painter.text(
+                        r.min + Vec2::new(4.0, 4.0),
+                        egui::Align2::LEFT_TOP,
+                        format!("Paragraph Frame ({:.0} mm)", (current_mm.x - start_mm.x).abs()),
+                        egui::FontId::proportional(10.0),
+                        Color32::from_rgb(100, 181, 246),
+                    );
+                }
+            }
+            Some(DragAction::EraseStroke { points }) => {
+                let r_px = (self.eraser_radius_mm as f32 * self.viewport.px_per_mm).max(2.0);
+                let pts: Vec<Pos2> = points.iter().map(|&p| to_pos(p)).collect();
+                if pts.len() >= 2 {
+                    painter.add(egui::Shape::line(
+                        pts,
+                        Stroke::new(
+                            r_px * 2.0,
+                            Color32::from_rgba_unmultiplied(240, 128, 150, 90),
+                        ),
                     ));
                 }
             }

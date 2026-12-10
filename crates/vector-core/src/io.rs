@@ -9,7 +9,7 @@ use vtracer::{ColorImage as VTracerImage, Config as VTracerConfig, Preset};
 
 use crate::color::Color;
 use crate::document::Document;
-use crate::effects::build_live_contour_objects;
+use crate::effects::{build_block_shadow_object, build_live_contour_objects};
 use crate::path::VectorPath;
 use crate::shape::{
     build_stroke_arrowheads, ArrowheadStyle, BitmapData, ContourDirection, FillStyle, FountainKind,
@@ -24,6 +24,128 @@ const MM_TO_PT: f32 = 72.0 / 25.4;
 pub enum TraceMode {
     Color,
     BlackAndWhite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BitmapAdjustOp {
+    Grayscale,
+    Sepia,
+    Invert,
+    Adjust {
+        brightness: f32,
+        contrast: f32,
+        saturation: f32,
+    },
+    Blur {
+        radius: usize,
+    },
+}
+
+/// Applies CorelDRAW-style color adjustments or filters directly to a `BitmapData` RGBA buffer.
+pub fn apply_bitmap_effect(bd: &mut BitmapData, op: BitmapAdjustOp) {
+    let clamp_u8 = |v: f32| v.round().clamp(0.0, 255.0) as u8;
+    match op {
+        BitmapAdjustOp::Grayscale => {
+            for px in bd.rgba.chunks_exact_mut(4) {
+                let y = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+                let g = clamp_u8(y);
+                px[0] = g;
+                px[1] = g;
+                px[2] = g;
+            }
+        }
+        BitmapAdjustOp::Sepia => {
+            for px in bd.rgba.chunks_exact_mut(4) {
+                let (r, g, b) = (px[0] as f32, px[1] as f32, px[2] as f32);
+                px[0] = clamp_u8(0.393 * r + 0.769 * g + 0.189 * b);
+                px[1] = clamp_u8(0.349 * r + 0.686 * g + 0.168 * b);
+                px[2] = clamp_u8(0.272 * r + 0.534 * g + 0.131 * b);
+            }
+        }
+        BitmapAdjustOp::Invert => {
+            for px in bd.rgba.chunks_exact_mut(4) {
+                px[0] = 255 - px[0];
+                px[1] = 255 - px[1];
+                px[2] = 255 - px[2];
+            }
+        }
+        BitmapAdjustOp::Adjust {
+            brightness,
+            contrast,
+            saturation,
+        } => {
+            let b_off = brightness.clamp(-100.0, 100.0) * 2.55;
+            let c_val = contrast.clamp(-100.0, 100.0) * 2.55;
+            let c_factor = (259.0 * (c_val + 255.0)) / (255.0 * (259.0 - c_val).max(1.0));
+            let sat_factor = (1.0 + saturation.clamp(-100.0, 100.0) / 100.0).max(0.0);
+
+            for px in bd.rgba.chunks_exact_mut(4) {
+                let mut r = c_factor * (px[0] as f32 - 128.0) + 128.0 + b_off;
+                let mut g = c_factor * (px[1] as f32 - 128.0) + 128.0 + b_off;
+                let mut b = c_factor * (px[2] as f32 - 128.0) + 128.0 + b_off;
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                r = lum + (r - lum) * sat_factor;
+                g = lum + (g - lum) * sat_factor;
+                b = lum + (b - lum) * sat_factor;
+                px[0] = clamp_u8(r);
+                px[1] = clamp_u8(g);
+                px[2] = clamp_u8(b);
+            }
+        }
+        BitmapAdjustOp::Blur { radius } => {
+            let r = radius.clamp(1, 20);
+            let w = bd.width_px as usize;
+            let h = bd.height_px as usize;
+            if w == 0 || h == 0 || bd.rgba.len() < w * h * 4 {
+                return;
+            }
+            for _pass in 0..2 {
+                // Horizontal pass
+                let mut tmp = vec![0u8; bd.rgba.len()];
+                for y in 0..h {
+                    for x in 0..w {
+                        let x0 = x.saturating_sub(r);
+                        let x1 = (x + r).min(w - 1);
+                        let cnt = (x1 - x0 + 1) as u32;
+                        let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                        for xx in x0..=x1 {
+                            let i = (y * w + xx) * 4;
+                            sr += bd.rgba[i] as u32;
+                            sg += bd.rgba[i + 1] as u32;
+                            sb += bd.rgba[i + 2] as u32;
+                            sa += bd.rgba[i + 3] as u32;
+                        }
+                        let o = (y * w + x) * 4;
+                        tmp[o] = (sr / cnt) as u8;
+                        tmp[o + 1] = (sg / cnt) as u8;
+                        tmp[o + 2] = (sb / cnt) as u8;
+                        tmp[o + 3] = (sa / cnt) as u8;
+                    }
+                }
+                // Vertical pass
+                for x in 0..w {
+                    for y in 0..h {
+                        let y0 = y.saturating_sub(r);
+                        let y1 = (y + r).min(h - 1);
+                        let cnt = (y1 - y0 + 1) as u32;
+                        let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                        for yy in y0..=y1 {
+                            let i = (yy * w + x) * 4;
+                            sr += tmp[i] as u32;
+                            sg += tmp[i + 1] as u32;
+                            sb += tmp[i + 2] as u32;
+                            sa += tmp[i + 3] as u32;
+                        }
+                        let o = (y * w + x) * 4;
+                        bd.rgba[o] = (sr / cnt) as u8;
+                        bd.rgba[o + 1] = (sg / cnt) as u8;
+                        bd.rgba[o + 2] = (sb / cnt) as u8;
+                        bd.rgba[o + 3] = (sa / cnt) as u8;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Imports an image (PNG/JPG/WebP) into a centered `ShapeKind::Bitmap` object.
@@ -396,6 +518,10 @@ fn write_svg_object(
         return;
     }
 
+    if let Some(bs_obj) = build_block_shadow_object(obj, fonts) {
+        write_svg_object(&bs_obj, parent_aff, fonts, defs, body, grad_idx);
+    }
+
     let live_contours = if obj.contour.is_some() {
         build_live_contour_objects(obj, fonts)
     } else {
@@ -662,6 +788,10 @@ pub(crate) fn write_pdf_object(
             write_pdf_object(c, aff, page_h_mm, fonts, use_cmyk, content);
         }
         return;
+    }
+
+    if let Some(bs_obj) = build_block_shadow_object(obj, fonts) {
+        write_pdf_object(&bs_obj, parent_aff, page_h_mm, fonts, use_cmyk, content);
     }
 
     let live_contours = if obj.contour.is_some() {

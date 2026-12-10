@@ -7,9 +7,9 @@ use vello::peniko::{
 };
 use vello::{wgpu, AaConfig, RenderParams, Renderer, RendererOptions, Scene};
 use vector_core::{
-    build_live_contour_objects, build_stroke_arrowheads, Color, ContourDirection, Document,
-    FillStyle, FontEngine, FountainKind, GuidelineOrientation, LineJoin, ShapeKind, StrokeStyle,
-    VectorObject,
+    build_block_shadow_object, build_live_contour_objects, build_stroke_arrowheads, Color,
+    ContourDirection, Document, FillStyle, FontEngine, FountainKind, GuidelineOrientation,
+    LineJoin, ShapeKind, StrokeStyle, VectorObject,
 };
 
 use crate::{VectorRenderer, ViewportTransform};
@@ -163,6 +163,11 @@ impl VelloGpuRenderer {
                 * vello::kurbo::Affine::scale_non_uniform(sx, sy);
             scene.draw_image(&img, bmp_aff);
             return;
+        }
+
+        // 0a. Live Block Shadow / 3D Extrude
+        if let Some(bs_obj) = build_block_shadow_object(obj, fonts) {
+            Self::encode_object(scene, &bs_obj, vp_aff, fonts, wireframe, wire_width_mm);
         }
 
         // 0. Live Outside Contour

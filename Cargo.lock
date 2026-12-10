@@ -1814,7 +1814,7 @@ dependencies = [
  "log",
  "presser",
  "thiserror 2.0.21",
- "windows 0.58.0",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -3406,6 +3406,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4534,6 +4540,7 @@ dependencies = [
  "image",
  "kurbo 0.11.3",
  "pdf-writer",
+ "qrcode",
  "serde",
  "serde_json",
  "ttf-parser",
@@ -4552,6 +4559,7 @@ dependencies = [
  "image",
  "kurbo 0.11.3",
  "rfd",
+ "serde",
  "serde_json",
  "uuid",
  "vector-core",

@@ -802,3 +802,383 @@ pub fn apply_envelope_warp(
     let bounds = fonts.object_world_bounds(obj);
     warp_object_with_bounds(obj, Affine::IDENTITY, bounds, fonts, preset, strength)
 }
+
+/// Builds a solid 3D extruded vector silhouette (`BlockShadow`) behind `obj`.
+pub fn build_block_shadow_object(obj: &VectorObject, fonts: &FontEngine) -> Option<VectorObject> {
+    let bs = obj.block_shadow.as_ref()?;
+    if bs.offset_x_mm.hypot(bs.offset_y_mm) < 0.05 {
+        return None;
+    }
+    if matches!(obj.shape, ShapeKind::Bitmap(_) | ShapeKind::Group(_)) {
+        return None;
+    }
+
+    let mut bez = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        _ => obj.shape.to_local_path(),
+    };
+    bez.apply_affine(obj.affine());
+
+    let mut contours: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut cur: Vec<[f64; 2]> = Vec::new();
+    kurbo::flatten(bez.iter(), 0.25, |el| match el {
+        PathEl::MoveTo(p) => {
+            if cur.len() >= 3 {
+                contours.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+            cur.push([p.x, p.y]);
+        }
+        PathEl::LineTo(p) => {
+            if cur
+                .last()
+                .map(|q| (q[0] - p.x).hypot(q[1] - p.y) > 1e-3)
+                .unwrap_or(true)
+            {
+                cur.push([p.x, p.y]);
+            }
+        }
+        PathEl::ClosePath => {
+            if cur.len() >= 3 {
+                contours.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+        _ => {}
+    });
+    if cur.len() >= 3 {
+        contours.push(cur);
+    }
+    if contours.is_empty() {
+        return None;
+    }
+
+    let dx = bs.offset_x_mm;
+    let dy = bs.offset_y_mm;
+    let mut pieces: Vec<Vec<[f64; 2]>> = Vec::new();
+
+    for poly in &contours {
+        // Original face + shifted end face
+        pieces.push(poly.clone());
+        let shifted: Vec<[f64; 2]> = poly.iter().map(|p| [p[0] + dx, p[1] + dy]).collect();
+        pieces.push(shifted);
+
+        // Extruded side quads connecting every edge to its shifted copy
+        let n = poly.len();
+        for i in 0..n {
+            let a = poly[i];
+            let b = poly[(i + 1) % n];
+            let a2 = [a[0] + dx, a[1] + dy];
+            let b2 = [b[0] + dx, b[1] + dy];
+            // Skip degenerate quads collinear with extrusion direction
+            let cross = (b[0] - a[0]) * dy - (b[1] - a[1]) * dx;
+            if cross.abs() > 1e-4 {
+                if cross > 0.0 {
+                    pieces.push(vec![a, b, b2, a2]);
+                } else {
+                    pieces.push(vec![a, a2, b2, b]);
+                }
+            }
+        }
+    }
+
+    let empty_clip: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut overlay =
+        i_overlay::float::overlay::FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(
+            &pieces,
+            &empty_clip,
+        );
+    let unified = overlay.overlay(
+        i_overlay::core::overlay_rule::OverlayRule::Subject,
+        i_overlay::core::fill_rule::FillRule::NonZero,
+    );
+    let vp = VectorPath::from_polygons(&unified);
+    if vp.subpaths.is_empty() {
+        return None;
+    }
+
+    let mut out_bez = vp.to_kurbo();
+    let bbox = out_bez.bounding_box();
+    let cx = (bbox.x0 + bbox.x1) * 0.5;
+    let cy = (bbox.y0 + bbox.y1) * 0.5;
+    out_bez.apply_affine(Affine::translate((-cx, -cy)));
+    let centered_vp = VectorPath::from_kurbo(&out_bez);
+
+    let mut bs_obj = VectorObject::new(
+        format!("{} (Block Shadow)", obj.name),
+        ShapeKind::Path(centered_vp),
+        cx,
+        cy,
+    );
+    bs_obj.style.fill = Some(FillStyle::Solid(bs.color));
+    bs_obj.style.stroke = None;
+    bs_obj.style.opacity = obj.style.opacity;
+    Some(bs_obj)
+}
+
+/// Breaks a live Block Shadow into a standalone vector object placed directly behind `id`.
+pub fn break_block_shadow_apart(
+    doc: &mut Document,
+    id: uuid::Uuid,
+    fonts: &FontEngine,
+) -> Option<uuid::Uuid> {
+    let obj = doc.find_object(id)?.clone();
+    let shadow_obj = build_block_shadow_object(&obj, fonts)?;
+    let sid = shadow_obj.id;
+
+    for layer in &mut doc.active_page_mut().layers {
+        if let Some(pos) = layer.objects.iter().position(|o| o.id == id) {
+            layer.objects[pos].block_shadow = None;
+            layer.objects.insert(pos, shadow_obj);
+            return Some(sid);
+        }
+    }
+    None
+}
+
+/// CorelDRAW Artistic Media / Calligraphic Pen: sweeps a flat angled nib along `pts`
+/// and unions the ribbon into a clean closed filled vector curve.
+pub fn build_calligraphic_stroke_path(
+    pts: &[Point],
+    nib_width_mm: f64,
+    nib_angle_deg: f64,
+) -> Option<(VectorPath, Point)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let hw = (nib_width_mm.max(0.5)) * 0.5;
+    let rad = nib_angle_deg.to_radians();
+    let nx = rad.cos() * hw;
+    let ny = rad.sin() * hw;
+
+    let mut quads: Vec<Vec<[f64; 2]>> = Vec::new();
+    for win in pts.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if a.distance(b) < 0.05 {
+            continue;
+        }
+        let al = [a.x - nx, a.y - ny];
+        let ar = [a.x + nx, a.y + ny];
+        let bl = [b.x - nx, b.y - ny];
+        let br = [b.x + nx, b.y + ny];
+        // Build convex hull / oriented quad for this segment
+        let cross = (b.x - a.x) * (ar[1] - al[1]) - (b.y - a.y) * (ar[0] - al[0]);
+        if cross.abs() > 1e-4 {
+            if cross > 0.0 {
+                quads.push(vec![al, bl, br, ar]);
+            } else {
+                quads.push(vec![al, ar, br, bl]);
+            }
+        } else {
+            // Stroke moving nearly parallel to nib: add tiny thin quad so stroke stays continuous
+            let dx = b.x - a.x;
+            let dy = b.y - a.y;
+            let len = dx.hypot(dy).max(1e-4);
+            let px = -dy / len * 0.25;
+            let py = dx / len * 0.25;
+            quads.push(vec![
+                [a.x + px, a.y + py],
+                [b.x + px, b.y + py],
+                [b.x - px, b.y - py],
+                [a.x - px, a.y - py],
+            ]);
+        }
+    }
+    if quads.is_empty() {
+        return None;
+    }
+
+    let empty_clip: Vec<Vec<[f64; 2]>> = Vec::new();
+    let mut overlay =
+        i_overlay::float::overlay::FloatOverlay::<[f64; 2], i64>::from_subj_and_clip(
+            &quads,
+            &empty_clip,
+        );
+    let unified = overlay.overlay(
+        i_overlay::core::overlay_rule::OverlayRule::Subject,
+        i_overlay::core::fill_rule::FillRule::NonZero,
+    );
+    let vp = VectorPath::from_polygons(&unified);
+    if vp.subpaths.is_empty() {
+        return None;
+    }
+
+    let mut bez = vp.to_kurbo();
+    let bbox = bez.bounding_box();
+    let cx = (bbox.x0 + bbox.x1) * 0.5;
+    let cy = (bbox.y0 + bbox.y1) * 0.5;
+    bez.apply_affine(Affine::translate((-cx, -cy)));
+    Some((VectorPath::from_kurbo(&bez), Point::new(cx, cy)))
+}
+
+/// CorelDRAW Parallel Dimension Tool: builds a grouped vector dimension line with
+/// double arrowheads, perpendicular witness ticks, and an auto-formatted measurement label.
+pub fn build_parallel_dimension_object(
+    p0: Point,
+    p1: Point,
+    unit: crate::document::Unit,
+    font_family: &str,
+) -> Option<VectorObject> {
+    let dist_mm = p0.distance(p1);
+    if dist_mm < 1.0 {
+        return None;
+    }
+
+    let label = match unit {
+        crate::document::Unit::Millimeters => format!("{:.1} mm", dist_mm),
+        crate::document::Unit::Centimeters => format!("{:.2} cm", dist_mm / 10.0),
+        crate::document::Unit::Pixels => format!("{:.0} px", dist_mm * 96.0 / 25.4),
+    };
+
+    let mid = p0.lerp(p1, 0.5);
+    let dx = p1.x - p0.x;
+    let dy = p1.y - p0.y;
+    let ux = dx / dist_mm;
+    let uy = dy / dist_mm;
+    // Perpendicular unit vector
+    let nx = -uy;
+    let ny = ux;
+    let tick = 3.5;
+
+    // 1. Main dimension line with both-end Triangle arrowheads
+    let main_vp = VectorPath {
+        subpaths: vec![SubPath {
+            nodes: vec![
+                Node::corner(p0.x - mid.x, p0.y - mid.y),
+                Node::corner(p1.x - mid.x, p1.y - mid.y),
+            ],
+            closed: false,
+        }],
+    };
+    let mut main_line = VectorObject::new("Dimension Line", ShapeKind::Path(main_vp), mid.x, mid.y);
+    main_line.style.fill = None;
+    main_line.style.stroke = Some(StrokeStyle {
+        color: Color::rgb(30, 34, 42),
+        width_mm: 0.4,
+        dash_pattern: Vec::new(),
+        cap: crate::shape::LineCap::Butt,
+        join: crate::shape::LineJoin::Miter,
+        behind_fill: false,
+        scale_with_object: false,
+        start_arrow: crate::shape::ArrowheadStyle::Triangle,
+        end_arrow: crate::shape::ArrowheadStyle::Triangle,
+    });
+
+    // 2. Witness extension ticks at p0 and p1
+    let ticks_vp = VectorPath {
+        subpaths: vec![
+            SubPath {
+                nodes: vec![
+                    Node::corner(p0.x - mid.x - nx * tick, p0.y - mid.y - ny * tick),
+                    Node::corner(p0.x - mid.x + nx * tick, p0.y - mid.y + ny * tick),
+                ],
+                closed: false,
+            },
+            SubPath {
+                nodes: vec![
+                    Node::corner(p1.x - mid.x - nx * tick, p1.y - mid.y - ny * tick),
+                    Node::corner(p1.x - mid.x + nx * tick, p1.y - mid.y + ny * tick),
+                ],
+                closed: false,
+            },
+        ],
+    };
+    let mut ticks_obj = VectorObject::new("Witness Ticks", ShapeKind::Path(ticks_vp), mid.x, mid.y);
+    ticks_obj.style.fill = None;
+    ticks_obj.style.stroke = Some(StrokeStyle::solid(Color::rgb(30, 34, 42), 0.3));
+
+    // 3. Measurement text label slightly offset above the dimension line, kept upright
+    let mut angle_rad = dy.atan2(dx);
+    let mut label_nx = nx;
+    let mut label_ny = ny;
+    if angle_rad > std::f64::consts::FRAC_PI_2 || angle_rad < -std::f64::consts::FRAC_PI_2 {
+        angle_rad += std::f64::consts::PI;
+        label_nx = -label_nx;
+        label_ny = -label_ny;
+    }
+    let text_offset = 4.2;
+    let tx = mid.x - label_nx * text_offset;
+    let ty = mid.y - label_ny * text_offset;
+    let mut text_obj = VectorObject::new(
+        format!("Dim {}", label),
+        ShapeKind::Text(crate::shape::TextData {
+            content: label.clone(),
+            font_family: font_family.to_string(),
+            font_size_mm: 4.5,
+            bold: false,
+            italic: false,
+            align: crate::shape::TextAlign::Center,
+            line_height: 1.2,
+            letter_spacing_mm: 0.0,
+            frame_width_mm: None,
+            on_path: None,
+        }),
+        tx,
+        ty,
+    );
+    text_obj.style.fill = Some(FillStyle::Solid(Color::rgb(30, 34, 42)));
+    text_obj.style.stroke = None;
+    text_obj.rotate_around_pivot(angle_rad);
+
+    let mut group = VectorObject::new(
+        format!("Dimension ({})", label),
+        ShapeKind::Group(vec![ticks_obj, main_line, text_obj]),
+        0.0,
+        0.0,
+    );
+    group.style.stroke = None;
+    Some(group)
+}
+
+/// CorelDRAW Table Tool: creates a grouped vector grid of `cols x rows` cells
+/// with a lightly shaded header row and crisp cell borders.
+pub fn build_table_object(
+    cols: usize,
+    rows: usize,
+    width_mm: f64,
+    height_mm: f64,
+    cx: f64,
+    cy: f64,
+) -> VectorObject {
+    let cols = cols.clamp(1, 24);
+    let rows = rows.clamp(1, 40);
+    let w = width_mm.max(10.0);
+    let h = height_mm.max(6.0);
+    let cell_w = w / cols as f64;
+    let cell_h = h / rows as f64;
+    let x0 = -w * 0.5;
+    let y0 = -h * 0.5;
+
+    let mut cells = Vec::with_capacity(cols * rows);
+    for r in 0..rows {
+        for c in 0..cols {
+            let cell_cx = x0 + (c as f64 + 0.5) * cell_w;
+            let cell_cy = y0 + (r as f64 + 0.5) * cell_h;
+            let mut cell = VectorObject::new(
+                format!("Cell R{}C{}", r + 1, c + 1),
+                ShapeKind::rect(cell_w, cell_h),
+                cell_cx,
+                cell_cy,
+            );
+            cell.style.fill = Some(FillStyle::Solid(if r == 0 && rows > 1 {
+                Color::rgb(232, 236, 242)
+            } else {
+                Color::WHITE
+            }));
+            cell.style.stroke = Some(StrokeStyle::solid(Color::rgb(50, 54, 62), 0.35));
+            cells.push(cell);
+        }
+    }
+
+    let mut group = VectorObject::new(
+        format!("Table ({}x{})", cols, rows),
+        ShapeKind::Group(cells),
+        cx,
+        cy,
+    );
+    group.style.stroke = None;
+    group
+}

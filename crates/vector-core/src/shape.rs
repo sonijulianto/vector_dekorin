@@ -216,6 +216,9 @@ pub struct TextData {
     pub line_height: f64,
     #[serde(default)]
     pub letter_spacing_mm: f64,
+    /// When `Some(w)`, enables CorelDRAW Paragraph Text word-wrapping to `w` mm width.
+    #[serde(default)]
+    pub frame_width_mm: Option<f64>,
     #[serde(default)]
     pub on_path: Option<TextOnPath>,
 }
@@ -759,6 +762,23 @@ impl Default for Style {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlockShadow {
+    pub color: Color,
+    pub offset_x_mm: f64,
+    pub offset_y_mm: f64,
+}
+
+impl Default for BlockShadow {
+    fn default() -> Self {
+        Self {
+            color: Color::rgb(28, 30, 36),
+            offset_x_mm: 5.0,
+            offset_y_mm: 5.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct VectorObject {
     pub id: Uuid,
@@ -775,6 +795,8 @@ pub struct VectorObject {
     pub powerclip_contents: Vec<VectorObject>,
     #[serde(default)]
     pub contour: Option<ContourEffect>,
+    #[serde(default)]
+    pub block_shadow: Option<BlockShadow>,
 }
 
 impl VectorObject {
@@ -791,6 +813,7 @@ impl VectorObject {
             locked: false,
             powerclip_contents: Vec::new(),
             contour: None,
+            block_shadow: None,
         }
     }
 

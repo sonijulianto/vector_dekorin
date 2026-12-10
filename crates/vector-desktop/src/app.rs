@@ -8,19 +8,20 @@ use vector_core::{
     align_objects, apply_envelope_warp, apply_shaping, attach_text_to_path, break_contour_apart,
     build_selected_only_document, cmyk_palette, collect_document_colors, create_blend,
     crop_active_page, default_palette, detach_text_from_path, distribute_objects,
-    export_pdf_with_options, export_svg, extract_powerclip, group_objects, import_bitmap,
+    export_pdf_with_options, export_svg, extract_powerclip, generate_barcode_object,
+    generate_qr_code_object, group_objects, import_bitmap,
     import_cdr, import_svg, mirror_objects, powerclip_inside, reorder_object,
     replace_document_color, trace_bitmap_object, ungroup_object, AlignMode, ArrowheadStyle, Color,
     ContourCorner, ContourDirection, ContourEffect, CornerStyle, DistributeMode, Document,
     EllipseMode, EnvelopePreset, FillStyle, FontEngine, FountainKind, FountainTransparency,
     History, LineCap, LineJoin, NodeKind, OrderOp, Page, ShapeKind, ShapingOp, StrokeStyle,
-    TraceMode,
+    TraceMode, Unit,
 };
 use vector_render::{export_jpg_bytes, export_png_bytes};
 
 use crate::canvas_view::{CanvasState, EyedropperMode, SampleSize};
 use crate::dockers::{DockerContext, DockerTab, TransformDockerState};
-use crate::icons::toolbox_icon_button;
+use crate::icons::{flyout_tool_row, toolbox_icon_button};
 use crate::print_dialog::PrintDialogState;
 use crate::theme::apply_corel_modern_dark;
 use crate::tools::ToolKind;
@@ -56,6 +57,84 @@ impl Default for ExportDialog {
             pdf_bleed_mm: 0.0,
             pdf_crop_marks: false,
             selected_only: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertCodeKind {
+    QrCode,
+    Barcode39,
+}
+
+const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
+    &[ToolKind::Pick],
+    &[ToolKind::Shape],
+    &[
+        ToolKind::Crop,
+        ToolKind::Knife,
+        ToolKind::VirtualSegmentDelete,
+        ToolKind::Eraser,
+    ],
+    &[ToolKind::Zoom],
+    &[ToolKind::Freehand, ToolKind::CalligraphicPen, ToolKind::Pen],
+    &[ToolKind::Rectangle],
+    &[ToolKind::Ellipse],
+    &[ToolKind::Polygon],
+    &[ToolKind::Text, ToolKind::Table, ToolKind::Dimension],
+    &[ToolKind::Contour],
+    &[
+        ToolKind::InteractiveFill,
+        ToolKind::Transparency,
+        ToolKind::SmartFill,
+    ],
+    &[ToolKind::Eyedropper],
+];
+
+struct CopyPropsDialog {
+    open: bool,
+    copy_fill: bool,
+    copy_outline: bool,
+    copy_text: bool,
+    source_id: Option<Uuid>,
+}
+
+impl Default for CopyPropsDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            copy_fill: true,
+            copy_outline: true,
+            copy_text: true,
+            source_id: None,
+        }
+    }
+}
+
+struct InsertCodeDialog {
+    open: bool,
+    kind: InsertCodeKind,
+    text: String,
+    qr_size_mm: f64,
+    bc_width_mm: f64,
+    bc_height_mm: f64,
+    color: [u8; 3],
+    include_bg: bool,
+    error: Option<String>,
+}
+
+impl Default for InsertCodeDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            kind: InsertCodeKind::QrCode,
+            text: "https://dekorin.id".to_string(),
+            qr_size_mm: 40.0,
+            bc_width_mm: 65.0,
+            bc_height_mm: 24.0,
+            color: [0, 0, 0],
+            include_bg: true,
+            error: None,
         }
     }
 }
@@ -150,6 +229,12 @@ pub struct VectorDekorinApp {
     smart_dup: Option<SmartDupTracker>,
     find_replace_color: FindReplaceColorDialog,
     outline_pen: OutlinePenDialog,
+    insert_code: InsertCodeDialog,
+    flyout_active: [ToolKind; 12],
+    open_flyout: Option<(usize, egui::Pos2)>,
+    /// CorelDRAW 9-point Object Origin anchor `(col: 0..=2, row: 0..=2)`, default `(1, 1)` center.
+    object_origin: (u8, u8),
+    copy_props: CopyPropsDialog,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -215,6 +300,7 @@ impl Default for VectorDekorinApp {
                 DockerTab::Properties,
                 DockerTab::AlignDistribute,
                 DockerTab::Transformations,
+                DockerTab::Symbols,
             ]),
             current_file: None,
             status_message: "Ready".to_string(),
@@ -239,6 +325,24 @@ impl Default for VectorDekorinApp {
             smart_dup: None,
             find_replace_color: FindReplaceColorDialog::default(),
             outline_pen: OutlinePenDialog::default(),
+            insert_code: InsertCodeDialog::default(),
+            flyout_active: [
+                ToolKind::Pick,
+                ToolKind::Shape,
+                ToolKind::Crop,
+                ToolKind::Zoom,
+                ToolKind::Freehand,
+                ToolKind::Rectangle,
+                ToolKind::Ellipse,
+                ToolKind::Polygon,
+                ToolKind::Text,
+                ToolKind::Contour,
+                ToolKind::InteractiveFill,
+                ToolKind::Eyedropper,
+            ],
+            open_flyout: None,
+            object_origin: (1, 1),
+            copy_props: CopyPropsDialog::default(),
         }
     }
 }
@@ -312,6 +416,8 @@ impl VectorDekorinApp {
                 self.active_tool = ToolKind::Pick;
             } else if i.key_pressed(Key::F10) {
                 self.active_tool = ToolKind::Shape;
+            } else if i.key_pressed(Key::X) && !cmd {
+                self.active_tool = ToolKind::Eraser;
             } else if i.key_pressed(Key::Z) && !cmd {
                 self.active_tool = ToolKind::Zoom;
             } else if i.key_pressed(Key::F5) {
@@ -1550,6 +1656,18 @@ impl VectorDekorinApp {
                         self.open_outline_pen_dialog();
                         ui.close_menu();
                     }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Copy Properties From..."))
+                        .clicked()
+                    {
+                        self.copy_props.source_id = self
+                            .doc
+                            .all_objects_iter()
+                            .find(|o| !self.selected_ids.contains(&o.id))
+                            .map(|o| o.id);
+                        self.copy_props.open = true;
+                        ui.close_menu();
+                    }
                     if ui.button("Find & Replace Color...").clicked() {
                         if let Some(first) = collect_document_colors(&self.doc).first() {
                             self.find_replace_color.from_color = [first.r, first.g, first.b];
@@ -1816,6 +1934,24 @@ impl VectorDekorinApp {
                         }
                     });
                 });
+                ui.menu_button("Insert", |ui| {
+                    if ui.button("QR Code (Vector)...").clicked() {
+                        self.insert_code.kind = InsertCodeKind::QrCode;
+                        if self.insert_code.text.trim().is_empty() {
+                            self.insert_code.text = "https://dekorin.id".to_string();
+                        }
+                        self.insert_code.error = None;
+                        self.insert_code.open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Barcode Code-39 (Vector)...").clicked() {
+                        self.insert_code.kind = InsertCodeKind::Barcode39;
+                        self.insert_code.text = "VD-2026".to_string();
+                        self.insert_code.error = None;
+                        self.insert_code.open = true;
+                        ui.close_menu();
+                    }
+                });
             });
 
             ui.separator();
@@ -1897,6 +2033,102 @@ impl VectorDekorinApp {
                 }
                 ui.separator();
                 ui.label(egui::RichText::new("Click any enclosed area between shapes to create a filled object.").weak().small());
+                return;
+            }
+
+            // Knife / Virtual Segment Delete / Eraser Property Bars
+            if self.active_tool == ToolKind::Knife {
+                ui.label(egui::RichText::new("Knife Tool:").strong());
+                ui.label(
+                    egui::RichText::new("Drag a straight line across any shape to slice it into 2 separate vector objects.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::VirtualSegmentDelete {
+                ui.label(egui::RichText::new("Virtual Segment Delete:").strong());
+                ui.label(
+                    egui::RichText::new("Click any intersecting curve segment to trim it cleanly between intersection points.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::Eraser {
+                ui.label(egui::RichText::new("Eraser Tool (X):").strong());
+                ui.label("Radius:");
+                ui.add(
+                    egui::DragValue::new(&mut self.canvas.eraser_radius_mm)
+                        .speed(0.5)
+                        .range(1.0..=50.0)
+                        .suffix(" mm"),
+                );
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Drag across objects to erase parts (select objects first to limit erasing to selection).")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+
+            // Table & Dimension Tool Property Bars
+            if self.active_tool == ToolKind::Table {
+                ui.label(egui::RichText::new("Table Tool:").strong());
+                ui.label("Cols:");
+                ui.add(egui::DragValue::new(&mut self.canvas.table_cols).range(1..=20));
+                ui.label("Rows:");
+                ui.add(egui::DragValue::new(&mut self.canvas.table_rows).range(1..=30));
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Drag a rectangle on the canvas to create an editable vector table.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::Dimension {
+                ui.label(egui::RichText::new("Parallel Dimension:").strong());
+                ui.label("Units:");
+                ui.selectable_value(&mut self.doc.unit, Unit::Millimeters, "mm");
+                ui.selectable_value(&mut self.doc.unit, Unit::Centimeters, "cm");
+                ui.selectable_value(&mut self.doc.unit, Unit::Pixels, "px");
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Drag between two points to draw a dimension line with measurement.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+
+            // Calligraphic Pen Property Bar
+            if self.active_tool == ToolKind::CalligraphicPen {
+                ui.label(egui::RichText::new("Calligraphic Pen:").strong());
+                ui.label("Nib Width:");
+                ui.add(
+                    egui::DragValue::new(&mut self.canvas.calligraphy_nib_mm)
+                        .speed(0.2)
+                        .range(1.0..=30.0)
+                        .suffix(" mm"),
+                );
+                ui.label("Angle:");
+                ui.add(
+                    egui::DragValue::new(&mut self.canvas.calligraphy_angle_deg)
+                        .speed(1.0)
+                        .range(0.0..=180.0)
+                        .suffix("°"),
+                );
+                let mut cc = [
+                    self.canvas.calligraphy_color.r,
+                    self.canvas.calligraphy_color.g,
+                    self.canvas.calligraphy_color.b,
+                ];
+                ui.label("Ink:");
+                if ui.color_edit_button_srgb(&mut cc).changed() {
+                    self.canvas.calligraphy_color = Color::rgb(cc[0], cc[1], cc[2]);
+                }
                 return;
             }
 
@@ -2298,8 +2530,49 @@ impl VectorDekorinApp {
                 let id = self.selected_ids[0];
                 if let Some(obj) = self.doc.find_object(id).cloned() {
                     let bounds = self.font_engine.object_world_bounds(&obj);
-                    let mut cx = (bounds.x0 + bounds.x1) / 2.0;
-                    let mut cy = (bounds.y0 + bounds.y1) / 2.0;
+                    // CorelDRAW 9-Point Object Origin Anchor (3x3 mini-grid)
+                    let (orig_rect, orig_resp) =
+                        ui.allocate_exact_size(Vec2::splat(21.0), Sense::click());
+                    let p = ui.painter();
+                    for row in 0..3u8 {
+                        for col in 0..3u8 {
+                            let cell = egui::Rect::from_min_size(
+                                orig_rect.min + Vec2::new(col as f32 * 7.0 + 1.0, row as f32 * 7.0 + 1.0),
+                                Vec2::splat(5.0),
+                            );
+                            let active = self.object_origin == (col, row);
+                            p.rect_filled(
+                                cell,
+                                0.5,
+                                if active {
+                                    Color32::from_rgb(76, 175, 80)
+                                } else {
+                                    Color32::from_rgb(95, 100, 112)
+                                },
+                            );
+                        }
+                    }
+                    if orig_resp.clicked() {
+                        if let Some(pos) = orig_resp.interact_pointer_pos() {
+                            let c = ((pos.x - orig_rect.min.x) / 7.0).floor().clamp(0.0, 2.0) as u8;
+                            let r = ((pos.y - orig_rect.min.y) / 7.0).floor().clamp(0.0, 2.0) as u8;
+                            self.object_origin = (c, r);
+                        }
+                    }
+                    let _ = orig_resp.on_hover_text("Object Origin (9-Point Anchor for X / Y)");
+
+                    let anchor_x = match self.object_origin.0 {
+                        0 => bounds.x0,
+                        2 => bounds.x1,
+                        _ => (bounds.x0 + bounds.x1) * 0.5,
+                    };
+                    let anchor_y = match self.object_origin.1 {
+                        0 => bounds.y0,
+                        2 => bounds.y1,
+                        _ => (bounds.y0 + bounds.y1) * 0.5,
+                    };
+                    let mut cx = anchor_x;
+                    let mut cy = anchor_y;
                     let orig_w = bounds.width().max(0.5);
                     let orig_h = bounds.height().max(0.5);
                     let mut w = orig_w;
@@ -2311,7 +2584,7 @@ impl VectorDekorinApp {
                         .add(egui::DragValue::new(&mut cx).speed(0.5).suffix(" mm"))
                         .changed()
                     {
-                        let dx = cx - (bounds.x0 + bounds.x1) / 2.0;
+                        let dx = cx - anchor_x;
                         let prev = self.doc.clone();
                         if let Some(t) = self.doc.find_object_mut(id) {
                             t.translate(dx, 0.0);
@@ -2323,7 +2596,7 @@ impl VectorDekorinApp {
                         .add(egui::DragValue::new(&mut cy).speed(0.5).suffix(" mm"))
                         .changed()
                     {
-                        let dy = cy - (bounds.y0 + bounds.y1) / 2.0;
+                        let dy = cy - anchor_y;
                         let prev = self.doc.clone();
                         if let Some(t) = self.doc.find_object_mut(id) {
                             t.translate(0.0, dy);
@@ -2726,6 +2999,11 @@ impl VectorDekorinApp {
                 self.canvas.zoom_to_page(&self.doc);
             }
             ui.separator();
+            ui.label("Units:");
+            ui.selectable_value(&mut self.doc.unit, Unit::Millimeters, "mm");
+            ui.selectable_value(&mut self.doc.unit, Unit::Centimeters, "cm");
+            ui.selectable_value(&mut self.doc.unit, Unit::Pixels, "px");
+            ui.separator();
             ui.label(format!("Tool: {}", self.active_tool.label()));
         });
     }
@@ -2784,33 +3062,49 @@ impl VectorDekorinApp {
     }
 
     fn draw_toolbox(&mut self, ctx: &egui::Context) {
+        // Keep each flyout slot synced if active_tool was changed via keyboard shortcut
+        for (slot_idx, group) in TOOLBOX_GROUPS.iter().enumerate() {
+            if group.contains(&self.active_tool) {
+                self.flyout_active[slot_idx] = self.active_tool;
+            }
+        }
+
         egui::SidePanel::left("toolbox")
             .resizable(false)
             .exact_width(44.0)
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(4.0);
-                    for tool in [
-                        ToolKind::Pick,
-                        ToolKind::Shape,
-                        ToolKind::Crop,
-                        ToolKind::Zoom,
-                        ToolKind::Freehand,
-                        ToolKind::Pen,
-                        ToolKind::Rectangle,
-                        ToolKind::Ellipse,
-                        ToolKind::Polygon,
-                        ToolKind::Text,
-                        ToolKind::Contour,
-                        ToolKind::InteractiveFill,
-                        ToolKind::Transparency,
-                        ToolKind::SmartFill,
-                        ToolKind::Eyedropper,
-                    ] {
-                        let selected = self.active_tool == tool;
-                        if toolbox_icon_button(ui, tool, selected).clicked() {
-                            self.active_tool = tool;
-                            if tool == ToolKind::Eyedropper {
+                    for (slot_idx, group) in TOOLBOX_GROUPS.iter().enumerate() {
+                        let shown_tool = self.flyout_active[slot_idx];
+                        let has_flyout = group.len() > 1;
+                        let selected = group.contains(&self.active_tool);
+                        let resp = toolbox_icon_button(ui, shown_tool, selected, has_flyout);
+
+                        let corner_clicked = resp.clicked()
+                            && has_flyout
+                            && resp
+                                .interact_pointer_pos()
+                                .map(|pt| {
+                                    pt.x >= resp.rect.max.x - 10.0 && pt.y >= resp.rect.max.y - 10.0
+                                })
+                                .unwrap_or(false);
+
+                        if has_flyout
+                            && (resp.secondary_clicked()
+                                || corner_clicked
+                                || (resp.clicked() && selected))
+                        {
+                            let popup_pos = egui::Pos2::new(resp.rect.max.x + 6.0, resp.rect.min.y);
+                            if self.open_flyout.map(|(i, _)| i) == Some(slot_idx) {
+                                self.open_flyout = None;
+                            } else {
+                                self.open_flyout = Some((slot_idx, popup_pos));
+                            }
+                        } else if resp.clicked() {
+                            self.active_tool = shown_tool;
+                            self.open_flyout = None;
+                            if shown_tool == ToolKind::Eyedropper {
                                 self.canvas.eyedropper_mode = EyedropperMode::Sample;
                             }
                         }
@@ -2818,6 +3112,56 @@ impl VectorDekorinApp {
                     }
                 });
             });
+    }
+
+    fn draw_toolbox_flyout(&mut self, ctx: &egui::Context) {
+        let Some((slot_idx, pos)) = self.open_flyout else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.open_flyout = None;
+            return;
+        }
+        let Some(group) = TOOLBOX_GROUPS.get(slot_idx) else {
+            self.open_flyout = None;
+            return;
+        };
+
+        let mut close_now = false;
+        let area_resp = egui::Area::new(egui::Id::new("toolbox_flyout_popup"))
+            .fixed_pos(pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgb(38, 40, 46))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(82, 86, 98)))
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::same(4.0))
+                    .show(ui, |ui| {
+                        for &tool in *group {
+                            let is_sel = self.active_tool == tool;
+                            if flyout_tool_row(ui, tool, is_sel).clicked() {
+                                self.active_tool = tool;
+                                self.flyout_active[slot_idx] = tool;
+                                if tool == ToolKind::Eyedropper {
+                                    self.canvas.eyedropper_mode = EyedropperMode::Sample;
+                                }
+                                close_now = true;
+                            }
+                        }
+                    });
+            });
+
+        if close_now
+            || (ctx.input(|i| i.pointer.any_pressed())
+                && !area_resp.response.hovered()
+                && ctx
+                    .input(|i| i.pointer.interact_pos())
+                    .map(|p| p.x > 46.0)
+                    .unwrap_or(false))
+        {
+            self.open_flyout = None;
+        }
     }
 
     fn draw_color_palette(&mut self, ctx: &egui::Context) {
@@ -2968,10 +3312,13 @@ impl VectorDekorinApp {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "({:.1}, {:.1}) mm",
-                    self.canvas.cursor_world_mm.x, self.canvas.cursor_world_mm.y
-                ));
+                let (cx, cy) = (self.canvas.cursor_world_mm.x, self.canvas.cursor_world_mm.y);
+                let coord_label = match self.doc.unit {
+                    Unit::Millimeters => format!("({:.1}, {:.1}) mm", cx, cy),
+                    Unit::Centimeters => format!("({:.2}, {:.2}) cm", cx / 10.0, cy / 10.0),
+                    Unit::Pixels => format!("({:.0}, {:.0}) px", cx * 96.0 / 25.4, cy * 96.0 / 25.4),
+                };
+                ui.label(coord_label);
                 ui.separator();
                 if self.selected_ids.len() > 1 {
                     ui.label(format!("{} objects selected", self.selected_ids.len()));
@@ -3273,6 +3620,235 @@ impl VectorDekorinApp {
             self.status_message = "Removed Outline".to_string();
         }
     }
+
+    fn draw_insert_code_dialog(&mut self, ctx: &egui::Context) {
+        if !self.insert_code.open {
+            return;
+        }
+        let mut open = true;
+        let mut do_insert = false;
+
+        egui::Window::new("Insert QR Code / Barcode")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.insert_code.kind, InsertCodeKind::QrCode, "QR Code");
+                    ui.selectable_value(
+                        &mut self.insert_code.kind,
+                        InsertCodeKind::Barcode39,
+                        "Barcode (Code 39)",
+                    );
+                });
+                ui.separator();
+                ui.label("Content / URL / Product Code:");
+                ui.add(egui::TextEdit::singleline(&mut self.insert_code.text).desired_width(280.0));
+                ui.add_space(4.0);
+                match self.insert_code.kind {
+                    InsertCodeKind::QrCode => {
+                        ui.horizontal(|ui| {
+                            ui.label("Size:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.insert_code.qr_size_mm)
+                                    .speed(1.0)
+                                    .range(10.0..=300.0)
+                                    .suffix(" mm"),
+                            );
+                        });
+                    }
+                    InsertCodeKind::Barcode39 => {
+                        ui.horizontal(|ui| {
+                            ui.label("Width:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.insert_code.bc_width_mm)
+                                    .speed(1.0)
+                                    .range(20.0..=300.0)
+                                    .suffix(" mm"),
+                            );
+                            ui.label("Height:");
+                            ui.add(
+                                egui::DragValue::new(&mut self.insert_code.bc_height_mm)
+                                    .speed(1.0)
+                                    .range(8.0..=150.0)
+                                    .suffix(" mm"),
+                            );
+                        });
+                    }
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Color:");
+                    ui.color_edit_button_srgb(&mut self.insert_code.color);
+                    ui.checkbox(&mut self.insert_code.include_bg, "White Background");
+                });
+                if let Some(ref err) = self.insert_code.error {
+                    ui.label(egui::RichText::new(err).color(Color32::from_rgb(244, 67, 54)).small());
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Insert").clicked() {
+                        do_insert = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.insert_code.open = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.insert_code.open = false;
+        }
+        if do_insert {
+            let cx = self.doc.active_page().width_mm * 0.5;
+            let cy = self.doc.active_page().height_mm * 0.5;
+            let col = Color::rgb(
+                self.insert_code.color[0],
+                self.insert_code.color[1],
+                self.insert_code.color[2],
+            );
+            let res = match self.insert_code.kind {
+                InsertCodeKind::QrCode => generate_qr_code_object(
+                    &self.insert_code.text,
+                    self.insert_code.qr_size_mm,
+                    col,
+                    self.insert_code.include_bg,
+                    cx,
+                    cy,
+                ),
+                InsertCodeKind::Barcode39 => generate_barcode_object(
+                    &self.insert_code.text,
+                    self.insert_code.bc_width_mm,
+                    self.insert_code.bc_height_mm,
+                    col,
+                    self.insert_code.include_bg,
+                    cx,
+                    cy,
+                ),
+            };
+            match res {
+                Ok(obj) => {
+                    let id = obj.id;
+                    let label = obj.name.clone();
+                    let prev = self.doc.clone();
+                    self.doc.active_layer_mut().objects.push(obj);
+                    self.history.push_snapshot("Insert QR/Barcode", prev);
+                    self.selected_ids = vec![id];
+                    self.insert_code.open = false;
+                    self.insert_code.error = None;
+                    self.status_message = format!("Inserted {}", label);
+                }
+                Err(e) => {
+                    self.insert_code.error = Some(e);
+                }
+            }
+        }
+    }
+
+    fn draw_copy_props_dialog(&mut self, ctx: &egui::Context) {
+        if !self.copy_props.open {
+            return;
+        }
+        let mut open = true;
+        let mut do_apply = false;
+
+        let candidates: Vec<(Uuid, String)> = self
+            .doc
+            .all_objects_iter()
+            .filter(|o| !self.selected_ids.contains(&o.id))
+            .map(|o| (o.id, o.name.clone()))
+            .collect();
+
+        egui::Window::new("Copy Properties From...")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Properties to copy:").strong());
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.copy_props.copy_fill, "Fill & Transparency");
+                    ui.checkbox(&mut self.copy_props.copy_outline, "Outline Pen");
+                    ui.checkbox(&mut self.copy_props.copy_text, "Text Style");
+                });
+                ui.separator();
+                ui.label(egui::RichText::new("Source Object:").strong());
+                if candidates.is_empty() {
+                    ui.label(
+                        egui::RichText::new("(Need at least one other object on the page)")
+                            .weak()
+                            .small(),
+                    );
+                } else {
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for (cid, cname) in &candidates {
+                            let is_sel = self.copy_props.source_id == Some(*cid);
+                            if ui.selectable_label(is_sel, cname).clicked() {
+                                self.copy_props.source_id = Some(*cid);
+                            }
+                        }
+                    });
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let can_apply = self.copy_props.source_id.is_some()
+                        && !self.selected_ids.is_empty()
+                        && (self.copy_props.copy_fill
+                            || self.copy_props.copy_outline
+                            || self.copy_props.copy_text);
+                    if ui
+                        .add_enabled(can_apply, egui::Button::new("Apply"))
+                        .clicked()
+                    {
+                        do_apply = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.copy_props.open = false;
+                    }
+                });
+            });
+
+        if !open {
+            self.copy_props.open = false;
+        }
+        if do_apply {
+            if let Some(src_id) = self.copy_props.source_id {
+                if let Some(src) = self.doc.find_object(src_id).cloned() {
+                    let prev = self.doc.clone();
+                    for &tid in &self.selected_ids {
+                        if let Some(target) = self.doc.find_object_mut(tid) {
+                            if self.copy_props.copy_fill {
+                                target.style.fill = src.style.fill.clone();
+                                target.style.opacity = src.style.opacity;
+                                target.style.transparency = src.style.transparency.clone();
+                            }
+                            if self.copy_props.copy_outline {
+                                target.style.stroke = src.style.stroke.clone();
+                            }
+                            if self.copy_props.copy_text {
+                                if let (
+                                    ShapeKind::Text(ref src_td),
+                                    ShapeKind::Text(ref mut tgt_td),
+                                ) = (&src.shape, &mut target.shape)
+                                {
+                                    tgt_td.font_family = src_td.font_family.clone();
+                                    tgt_td.font_size_mm = src_td.font_size_mm;
+                                    tgt_td.bold = src_td.bold;
+                                    tgt_td.italic = src_td.italic;
+                                    tgt_td.align = src_td.align;
+                                    tgt_td.line_height = src_td.line_height;
+                                    tgt_td.letter_spacing_mm = src_td.letter_spacing_mm;
+                                }
+                            }
+                        }
+                    }
+                    self.history.push_snapshot("Copy Properties From", prev);
+                    self.status_message = format!("Copied properties from {}", src.name);
+                }
+            }
+            self.copy_props.open = false;
+        }
+    }
 }
 
 impl eframe::App for VectorDekorinApp {
@@ -3289,7 +3865,9 @@ impl eframe::App for VectorDekorinApp {
             || self.show_recovery_prompt
             || self.welcome_screen.open
             || self.find_replace_color.open
-            || self.outline_pen.open;
+            || self.outline_pen.open
+            || self.insert_code.open
+            || self.copy_props.open;
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -3317,10 +3895,13 @@ impl eframe::App for VectorDekorinApp {
 
         // Draw modals & canvas context menu AFTER CentralPanel so they always receive clicks cleanly on top
         self.draw_context_menu(ctx);
+        self.draw_toolbox_flyout(ctx);
         self.draw_export_dialog(ctx);
         self.draw_recovery_dialog(ctx);
         self.draw_find_replace_color_dialog(ctx);
         self.draw_outline_pen_dialog(ctx);
+        self.draw_insert_code_dialog(ctx);
+        self.draw_copy_props_dialog(ctx);
         match self
             .welcome_screen
             .show(ctx, &self.recent_files, autosave_path().exists())

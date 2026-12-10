@@ -1,4 +1,5 @@
 pub mod arrange;
+pub mod barcode;
 pub mod color;
 pub mod command;
 pub mod document;
@@ -16,17 +17,19 @@ pub use arrange::{
     reorder_object, replace_document_color, ungroup_object, AlignMode, DistributeMode, OrderOp,
     TransformRepeatOp,
 };
+pub use barcode::{generate_barcode_object, generate_qr_code_object};
 pub use color::{cmyk_palette, default_palette, Color};
 pub use command::History;
 pub use document::{Document, Guideline, GuidelineOrientation, Layer, Page, SnapSettings, Unit};
 pub use effects::{
-    apply_envelope_warp, attach_text_to_path, break_contour_apart, build_live_contour_objects,
-    create_blend, create_contour, detach_text_from_path, fit_text_to_path,
-    simplify_freehand_to_path, EnvelopePreset,
+    apply_envelope_warp, attach_text_to_path, break_block_shadow_apart, break_contour_apart,
+    build_block_shadow_object, build_calligraphic_stroke_path, build_live_contour_objects,
+    build_parallel_dimension_object, build_table_object, create_blend, create_contour,
+    detach_text_from_path, fit_text_to_path, simplify_freehand_to_path, EnvelopePreset,
 };
 pub use io::{
-    export_pdf, export_pdf_with_options, export_svg, import_bitmap, import_cdr, import_svg,
-    trace_bitmap_object, TraceMode,
+    apply_bitmap_effect, export_pdf, export_pdf_with_options, export_svg, import_bitmap,
+    import_cdr, import_svg, trace_bitmap_object, BitmapAdjustOp, TraceMode,
 };
 pub use path::{Node, NodeKind, SubPath, VectorPath};
 pub use print::{
@@ -34,18 +37,21 @@ pub use print::{
     TileLayout,
 };
 pub use shape::{
-    build_stroke_arrowheads, ArrowheadStyle, BitmapData, ColorStop, ContourCorner,
+    build_stroke_arrowheads, ArrowheadStyle, BitmapData, BlockShadow, ColorStop, ContourCorner,
     ContourDirection, ContourEffect, CornerStyle, DropShadow, EllipseMode, FillStyle,
     FountainFill, FountainKind, FountainTransparency, LineCap, LineJoin, ShapeKind, StrokeStyle,
     Style, TextAlign, TextData, TextOnPath, VectorObject,
 };
-pub use shaping::{apply_shaping, crop_active_page, smart_fill_at, ShapingOp};
+pub use shaping::{
+    apply_shaping, crop_active_page, erase_stroke_active_page, knife_cut_active_page,
+    smart_fill_at, virtual_segment_delete_at, ShapingOp,
+};
 pub use text::FontEngine;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kurbo::Point;
+    use kurbo::{Point, Shape};
 
     #[test]
     fn default_document_is_a4_mm() {
@@ -505,5 +511,138 @@ mod tests {
         let json = doc.to_vdek_json().expect("serialize");
         let parsed = Document::from_vdek_json(&json).expect("deserialize");
         assert_eq!(doc, parsed);
+    }
+
+    #[test]
+    fn knife_eraser_and_virtual_segment_delete_work() {
+        let fonts = FontEngine::default();
+
+        // 1. Knife splits a 40x20 rect vertically into 2 separate objects
+        let mut doc = Document::default();
+        let rect = VectorObject::new("Box", ShapeKind::rect(40.0, 20.0), 50.0, 50.0);
+        doc.active_layer_mut().objects.push(rect);
+        let parts = knife_cut_active_page(&mut doc, &fonts, &[], Point::new(50.0, 20.0), Point::new(50.0, 80.0));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(doc.active_page().layers[0].objects.len(), 2);
+
+        // 2. Eraser removes material from left part
+        assert!(erase_stroke_active_page(
+            &mut doc,
+            &fonts,
+            &[parts[0]],
+            &[Point::new(35.0, 50.0), Point::new(45.0, 50.0)],
+            4.0,
+        ));
+
+        // 3. Virtual Segment Delete trims the protruding top arc of an overlapping circle
+        let mut doc2 = Document::default();
+        let c1 = VectorObject::new("C1", ShapeKind::ellipse(40.0, 40.0), 50.0, 50.0);
+        let c2 = VectorObject::new("C2", ShapeKind::ellipse(40.0, 40.0), 70.0, 50.0);
+        doc2.active_layer_mut().objects.extend([c1, c2]);
+        // Click on the right-most edge of C1 at (70, 50) which is inside C2, bounded by the 2 intersections
+        assert!(virtual_segment_delete_at(&mut doc2, &fonts, Point::new(70.0, 50.0), 3.0));
+        assert!(matches!(doc2.active_page().layers[0].objects[0].shape, ShapeKind::Path(_)));
+    }
+
+    #[test]
+    fn block_shadow_and_calligraphic_pen_work() {
+        let fonts = FontEngine::default();
+        let mut doc = Document::default();
+        let mut rect = VectorObject::new("Logo", ShapeKind::rect(30.0, 20.0), 50.0, 50.0);
+        rect.block_shadow = Some(BlockShadow {
+            color: Color::BLACK,
+            offset_x_mm: 6.0,
+            offset_y_mm: 6.0,
+        });
+        let id = rect.id;
+        doc.active_layer_mut().objects.push(rect);
+
+        let bs = build_block_shadow_object(doc.find_object(id).unwrap(), &fonts).expect("bs");
+        assert!(bs.world_bounds().x1 > 70.0);
+        assert!(break_block_shadow_apart(&mut doc, id, &fonts).is_some());
+        assert_eq!(doc.active_page().layers[0].objects.len(), 2);
+
+        let pts = vec![
+            Point::new(10.0, 10.0),
+            Point::new(25.0, 12.0),
+            Point::new(35.0, 30.0),
+        ];
+        let (vp, _) = build_calligraphic_stroke_path(&pts, 6.0, 45.0).expect("calligraphy");
+        assert!(!vp.subpaths.is_empty());
+    }
+
+    #[test]
+    fn qr_code_and_barcode_generators_work() {
+        let qr = generate_qr_code_object("https://dekorin.id", 40.0, Color::BLACK, true, 100.0, 100.0)
+            .expect("qr");
+        assert!((qr.world_bounds().width() - 40.0).abs() < 0.5);
+
+        let bc = generate_barcode_object("VD-2026", 60.0, 20.0, Color::BLACK, true, 100.0, 150.0)
+            .expect("barcode");
+        assert!((bc.world_bounds().width() - 60.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn dimension_and_table_builders_work() {
+        let dim = build_parallel_dimension_object(
+            Point::new(20.0, 40.0),
+            Point::new(80.0, 40.0),
+            Unit::Millimeters,
+            "Arial",
+        )
+        .expect("dim");
+        assert!(dim.name.contains("60.0 mm"));
+
+        let table = build_table_object(4, 3, 120.0, 45.0, 100.0, 100.0);
+        if let ShapeKind::Group(ref cells) = table.shape {
+            assert_eq!(cells.len(), 12);
+        } else {
+            panic!("expected Group for Table");
+        }
+    }
+
+    #[test]
+    fn paragraph_text_word_wrapping_works() {
+        let fonts = FontEngine::default();
+        let td = TextData {
+            content: "Vector Dekorin adalah aplikasi desain grafis vektor desktop".to_string(),
+            font_family: fonts.default_family(),
+            font_size_mm: 6.0,
+            bold: false,
+            italic: false,
+            align: TextAlign::Left,
+            line_height: 1.25,
+            letter_spacing_mm: 0.0,
+            frame_width_mm: Some(45.0),
+            on_path: None,
+        };
+        let path = fonts.text_to_local_path(&td);
+        let b = path.bounding_box();
+        // Wrapped paragraph should stay within ~48mm width and span multiple lines (> 12mm height)
+        assert!(b.width() <= 50.0);
+        assert!(b.height() > 10.0);
+    }
+
+    #[test]
+    fn bitmap_effects_and_adjustments_work() {
+        let mut bd = BitmapData {
+            width_px: 2,
+            height_px: 2,
+            width_mm: 20.0,
+            height_mm: 20.0,
+            rgba: vec![
+                200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255, 200, 100, 50, 255,
+            ],
+        };
+        apply_bitmap_effect(&mut bd, BitmapAdjustOp::Grayscale);
+        assert_eq!(bd.rgba[0], bd.rgba[1]);
+        assert_eq!(bd.rgba[1], bd.rgba[2]);
+        let gray = bd.rgba[0];
+
+        apply_bitmap_effect(&mut bd, BitmapAdjustOp::Invert);
+        assert_eq!(bd.rgba[0], 255 - gray);
+
+        apply_bitmap_effect(&mut bd, BitmapAdjustOp::Blur { radius: 1 });
+        assert_eq!(bd.rgba.len(), 16);
     }
 }

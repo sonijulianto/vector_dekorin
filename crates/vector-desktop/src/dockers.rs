@@ -1,13 +1,118 @@
+use std::path::PathBuf;
+
 use egui_dock::TabViewer;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vector_core::{
-    align_objects, apply_envelope_warp, apply_transform_repeat, break_contour_apart,
-    distribute_objects, extract_powerclip, trace_bitmap_object, AlignMode, ArrowheadStyle, Color,
+    align_objects, apply_bitmap_effect, apply_envelope_warp, apply_transform_repeat,
+    break_block_shadow_apart, break_contour_apart, distribute_objects, extract_powerclip,
+    trace_bitmap_object, AlignMode, ArrowheadStyle, BitmapAdjustOp, BlockShadow, Color,
     ContourCorner, ContourDirection, ContourEffect, CornerStyle, DistributeMode, Document,
     DropShadow, EllipseMode, EnvelopePreset, FillStyle, FontEngine, FountainFill, FountainKind,
-    FountainTransparency, History, Layer, LineCap, LineJoin, ShapeKind, TextAlign, TraceMode,
-    TransformRepeatOp,
+    FountainTransparency, History, Layer, LineCap, LineJoin, Node, ShapeKind, SubPath, TextAlign,
+    TraceMode, TransformRepeatOp, VectorObject, VectorPath,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolEntry {
+    pub name: String,
+    pub object: VectorObject,
+}
+
+fn symbols_file_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join("Library").join("Application Support").join("Vector Dekorin"));
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .map(|a| a.join("Vector Dekorin"));
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .map(|h| h.join(".config").join("vector-dekorin"));
+    let dir = base.unwrap_or_else(|| std::env::temp_dir().join("vector_dekorin"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join("symbols.json")
+}
+
+fn default_symbols() -> Vec<SymbolEntry> {
+    let mut badge = VectorObject::new(
+        "Promo Star",
+        ShapeKind::Polygon {
+            width: 36.0,
+            height: 36.0,
+            sides: 12,
+            inner_ratio: 0.78,
+        },
+        0.0,
+        0.0,
+    );
+    badge.style.fill = Some(FillStyle::Solid(Color::rgb(255, 200, 0)));
+
+    let mut pill = VectorObject::new(
+        "Rounded Badge",
+        ShapeKind::Rectangle {
+            width: 50.0,
+            height: 18.0,
+            corner_radius: 9.0,
+            corner_style: CornerStyle::Round,
+        },
+        0.0,
+        0.0,
+    );
+    pill.style.fill = Some(FillStyle::Solid(Color::rgb(0, 174, 239)));
+
+    let arrow_vp = VectorPath {
+        subpaths: vec![SubPath {
+            nodes: vec![
+                Node::corner(-20.0, -5.0),
+                Node::corner(6.0, -5.0),
+                Node::corner(6.0, -12.0),
+                Node::corner(20.0, 0.0),
+                Node::corner(6.0, 12.0),
+                Node::corner(6.0, 5.0),
+                Node::corner(-20.0, 5.0),
+            ],
+            closed: true,
+        }],
+    };
+    let mut arrow = VectorObject::new("Arrow Right", ShapeKind::Path(arrow_vp), 0.0, 0.0);
+    arrow.style.fill = Some(FillStyle::Solid(Color::rgb(76, 175, 80)));
+
+    vec![
+        SymbolEntry {
+            name: "Promo Star (12pt)".to_string(),
+            object: badge,
+        },
+        SymbolEntry {
+            name: "Rounded Badge".to_string(),
+            object: pill,
+        },
+        SymbolEntry {
+            name: "Arrow Right".to_string(),
+            object: arrow,
+        },
+    ]
+}
+
+fn load_symbols() -> Vec<SymbolEntry> {
+    if let Ok(text) = std::fs::read_to_string(symbols_file_path()) {
+        if let Ok(list) = serde_json::from_str::<Vec<SymbolEntry>>(&text) {
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    default_symbols()
+}
+
+fn save_symbols(list: &[SymbolEntry]) {
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(symbols_file_path(), json);
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TransformTabMode {
@@ -38,6 +143,12 @@ pub struct TransformDockerState {
     pub warp_strength_pct: f64,
     pub renaming_layer: Option<(usize, String)>,
     pub renaming_object: Option<(Uuid, String)>,
+    pub symbols: Vec<SymbolEntry>,
+    pub new_symbol_name: String,
+    pub bmp_brightness: f32,
+    pub bmp_contrast: f32,
+    pub bmp_saturation: f32,
+    pub bmp_blur_radius: usize,
 }
 
 impl Default for TransformDockerState {
@@ -63,6 +174,12 @@ impl Default for TransformDockerState {
             warp_strength_pct: 55.0,
             renaming_layer: None,
             renaming_object: None,
+            symbols: load_symbols(),
+            new_symbol_name: String::new(),
+            bmp_brightness: 0.0,
+            bmp_contrast: 0.0,
+            bmp_saturation: 0.0,
+            bmp_blur_radius: 3,
         }
     }
 }
@@ -73,6 +190,7 @@ pub enum DockerTab {
     Properties,
     AlignDistribute,
     Transformations,
+    Symbols,
 }
 
 pub struct DockerContext<'a> {
@@ -97,6 +215,7 @@ impl<'a> TabViewer for DockerContext<'a> {
             DockerTab::Properties => "Object Properties".into(),
             DockerTab::AlignDistribute => "Align & Distribute".into(),
             DockerTab::Transformations => "Transformations".into(),
+            DockerTab::Symbols => "Symbols".into(),
         }
     }
 
@@ -106,6 +225,7 @@ impl<'a> TabViewer for DockerContext<'a> {
             DockerTab::Properties => self.draw_properties(ui),
             DockerTab::AlignDistribute => self.draw_align_distribute(ui),
             DockerTab::Transformations => self.draw_transformations(ui),
+            DockerTab::Symbols => self.draw_symbols(ui),
         }
     }
 }
@@ -640,6 +760,27 @@ impl<'a> DockerContext<'a> {
                         changed = true;
                     }
                 });
+                let mut is_para = td.frame_width_mm.is_some();
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut is_para, "Paragraph Wrap").changed() {
+                        td.frame_width_mm = if is_para { Some(80.0) } else { None };
+                        changed = true;
+                    }
+                    if let Some(ref mut fw) = td.frame_width_mm {
+                        if ui
+                            .add(
+                                egui::DragValue::new(fw)
+                                    .speed(0.5)
+                                    .range(10.0..=500.0)
+                                    .prefix("W:")
+                                    .suffix(" mm"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
                 if let Some(ref mut top) = td.on_path {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new("Text on Path (Live)").small().strong());
@@ -826,6 +967,89 @@ impl<'a> DockerContext<'a> {
                         }
                     }
                 });
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Bitmap Effects").small().strong());
+                let mut run_bmp_op: Option<(&'static str, BitmapAdjustOp)> = None;
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Grayscale").clicked() {
+                        run_bmp_op = Some(("Bitmap Grayscale", BitmapAdjustOp::Grayscale));
+                    }
+                    if ui.small_button("Sepia").clicked() {
+                        run_bmp_op = Some(("Bitmap Sepia", BitmapAdjustOp::Sepia));
+                    }
+                    if ui.small_button("Invert").clicked() {
+                        run_bmp_op = Some(("Bitmap Invert", BitmapAdjustOp::Invert));
+                    }
+                    if ui.small_button("Blur").clicked() {
+                        run_bmp_op = Some((
+                            "Bitmap Blur",
+                            BitmapAdjustOp::Blur {
+                                radius: self.transform_state.bmp_blur_radius,
+                            },
+                        ));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Blur px:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.transform_state.bmp_blur_radius)
+                            .range(1..=15),
+                    );
+                });
+                ui.add_space(4.0);
+                ui.label(egui::RichText::new("Color Adjustments").small().strong());
+                ui.horizontal(|ui| {
+                    ui.label("Bright:");
+                    ui.add(egui::Slider::new(
+                        &mut self.transform_state.bmp_brightness,
+                        -100.0..=100.0,
+                    ));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Contr:");
+                    ui.add(egui::Slider::new(
+                        &mut self.transform_state.bmp_contrast,
+                        -100.0..=100.0,
+                    ));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Satur:");
+                    ui.add(egui::Slider::new(
+                        &mut self.transform_state.bmp_saturation,
+                        -100.0..=100.0,
+                    ));
+                });
+                ui.horizontal(|ui| {
+                    if ui.small_button("Apply Adjustments").clicked() {
+                        run_bmp_op = Some((
+                            "Bitmap Color Adjust",
+                            BitmapAdjustOp::Adjust {
+                                brightness: self.transform_state.bmp_brightness,
+                                contrast: self.transform_state.bmp_contrast,
+                                saturation: self.transform_state.bmp_saturation,
+                            },
+                        ));
+                    }
+                    if ui.small_button("Reset").clicked() {
+                        self.transform_state.bmp_brightness = 0.0;
+                        self.transform_state.bmp_contrast = 0.0;
+                        self.transform_state.bmp_saturation = 0.0;
+                    }
+                });
+                if let Some((label, op)) = run_bmp_op {
+                    let prev = self.doc.clone();
+                    if let Some(target) = self.doc.find_object_mut(id) {
+                        if let ShapeKind::Bitmap(ref mut tbd) = target.shape {
+                            apply_bitmap_effect(tbd, op);
+                        }
+                    }
+                    self.history.push_snapshot(label, prev);
+                    if matches!(op, BitmapAdjustOp::Adjust { .. }) {
+                        self.transform_state.bmp_brightness = 0.0;
+                        self.transform_state.bmp_contrast = 0.0;
+                        self.transform_state.bmp_saturation = 0.0;
+                    }
+                }
             }
 
             if let Some(FillStyle::Fountain(mut ff)) = obj.style.fill.clone() {
@@ -1005,6 +1229,59 @@ impl<'a> DockerContext<'a> {
                         t.style.shadow = Some(sh);
                     }
                     self.history.push_snapshot("Edit Drop Shadow", prev);
+                }
+            }
+
+            // Block Shadow / 3D Extrude (CorelDRAW)
+            if !matches!(obj.shape, ShapeKind::Bitmap(_) | ShapeKind::Group(_)) {
+                let mut has_bs = obj.block_shadow.is_some();
+                if ui.checkbox(&mut has_bs, "Block Shadow / 3D Extrude").changed() {
+                    let prev = self.doc.clone();
+                    if let Some(t) = self.doc.find_object_mut(id) {
+                        t.block_shadow = if has_bs {
+                            Some(BlockShadow::default())
+                        } else {
+                            None
+                        };
+                    }
+                    self.history.push_snapshot("Toggle Block Shadow", prev);
+                }
+                if let Some(mut bs) = obj.block_shadow.clone() {
+                    let mut changed = false;
+                    let mut bsc = [bs.color.r, bs.color.g, bs.color.b];
+                    ui.horizontal(|ui| {
+                        ui.label("Depth:");
+                        if ui
+                            .add(egui::DragValue::new(&mut bs.offset_x_mm).speed(0.3).prefix("X:"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut bs.offset_y_mm).speed(0.3).prefix("Y:"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui.color_edit_button_srgb(&mut bsc).changed() {
+                            bs.color = Color::rgb(bsc[0], bsc[1], bsc[2]);
+                            changed = true;
+                        }
+                    });
+                    if changed {
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            t.block_shadow = Some(bs);
+                        }
+                        self.history.push_snapshot("Edit Block Shadow", prev);
+                    }
+                    if ui.small_button("Break Block Shadow Apart").clicked() {
+                        let prev = self.doc.clone();
+                        if let Some(sid) = break_block_shadow_apart(self.doc, id, self.fonts) {
+                            self.history.push_snapshot("Break Block Shadow Apart", prev);
+                            *self.selected_ids = vec![sid];
+                        }
+                    }
                 }
             }
 
@@ -1875,6 +2152,133 @@ impl<'a> DockerContext<'a> {
             if !new_ids.is_empty() {
                 self.history.push_snapshot(label, prev);
                 *self.selected_ids = new_ids;
+            }
+        }
+    }
+
+    fn draw_symbols(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Symbols & Clipart Library").strong());
+        ui.label(
+            egui::RichText::new("Save logos/ornaments for quick reuse across projects.")
+                .weak()
+                .small(),
+        );
+        ui.separator();
+
+        let has_sel = !self.selected_ids.is_empty();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.transform_state.new_symbol_name)
+                    .hint_text("Symbol name...")
+                    .desired_width(115.0),
+            );
+            if ui
+                .add_enabled(has_sel, egui::Button::new("+ Save"))
+                .on_hover_text("Save selected object(s) to Symbols Library")
+                .clicked()
+            {
+                let items: Vec<VectorObject> = self
+                    .selected_ids
+                    .iter()
+                    .filter_map(|&id| self.doc.find_object(id).cloned())
+                    .collect();
+                if !items.is_empty() {
+                    let mut union: Option<kurbo::Rect> = None;
+                    for o in &items {
+                        let b = self.fonts.object_world_bounds(o);
+                        union = Some(match union {
+                            Some(u) => u.union(b),
+                            None => b,
+                        });
+                    }
+                    let (cx, cy) = union
+                        .map(|u| ((u.x0 + u.x1) * 0.5, (u.y0 + u.y1) * 0.5))
+                        .unwrap_or((0.0, 0.0));
+                    let sym_name = if self.transform_state.new_symbol_name.trim().is_empty() {
+                        items[0].name.clone()
+                    } else {
+                        self.transform_state.new_symbol_name.trim().to_string()
+                    };
+                    let mut sym_obj = if items.len() == 1 {
+                        let mut o = items.into_iter().next().unwrap();
+                        o.translate(-cx, -cy);
+                        o
+                    } else {
+                        let centered: Vec<VectorObject> = items
+                            .into_iter()
+                            .map(|mut o| {
+                                o.translate(-cx, -cy);
+                                o
+                            })
+                            .collect();
+                        let mut g = VectorObject::new(
+                            sym_name.clone(),
+                            ShapeKind::Group(centered),
+                            0.0,
+                            0.0,
+                        );
+                        g.style.stroke = None;
+                        g
+                    };
+                    sym_obj.name = sym_name.clone();
+                    self.transform_state.symbols.insert(
+                        0,
+                        SymbolEntry {
+                            name: sym_name,
+                            object: sym_obj,
+                        },
+                    );
+                    self.transform_state.new_symbol_name.clear();
+                    save_symbols(&self.transform_state.symbols);
+                }
+            }
+        });
+        ui.add_space(6.0);
+
+        let mut insert_idx: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (idx, sym) in self.transform_state.symbols.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(&sym.name)
+                        .on_hover_text("Click to insert onto active page")
+                        .clicked()
+                    {
+                        insert_idx = Some(idx);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("X")
+                            .on_hover_text("Remove symbol from library")
+                            .clicked()
+                        {
+                            delete_idx = Some(idx);
+                        }
+                    });
+                });
+            }
+        });
+
+        if let Some(idx) = insert_idx {
+            if let Some(sym) = self.transform_state.symbols.get(idx) {
+                let mut obj = sym.object.clone();
+                obj.id = Uuid::new_v4();
+                let cx = self.doc.active_page().width_mm * 0.5;
+                let cy = self.doc.active_page().height_mm * 0.5;
+                obj.translate(cx, cy);
+                let id = obj.id;
+                let prev = self.doc.clone();
+                self.doc.active_layer_mut().objects.push(obj);
+                self.history.push_snapshot("Insert Symbol", prev);
+                *self.selected_ids = vec![id];
+            }
+        }
+        if let Some(idx) = delete_idx {
+            if idx < self.transform_state.symbols.len() {
+                self.transform_state.symbols.remove(idx);
+                save_symbols(&self.transform_state.symbols);
             }
         }
     }

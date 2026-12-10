@@ -11,9 +11,9 @@ use tiny_skia::{
     Transform,
 };
 use vector_core::{
-    build_live_contour_objects, build_stroke_arrowheads, BitmapData, Color, ContourDirection,
-    Document, FillStyle, FontEngine, FountainKind, FountainTransparency, GuidelineOrientation,
-    LineJoin, ShapeKind, StrokeStyle, VectorObject,
+    build_block_shadow_object, build_live_contour_objects, build_stroke_arrowheads, BitmapData,
+    Color, ContourDirection, Document, FillStyle, FontEngine, FountainKind, FountainTransparency,
+    GuidelineOrientation, LineJoin, ShapeKind, StrokeStyle, VectorObject,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -293,6 +293,11 @@ impl TinySkiaRenderer {
                 self.pixmap.draw_pixmap(0, 0, bmp_ref, &pp, bmp_ts, mask);
             }
             return;
+        }
+
+        // 0a. Live Block Shadow / 3D Extrude (drawn behind everything)
+        if let Some(bs_obj) = build_block_shadow_object(obj, fonts) {
+            self.draw_object(&bs_obj, ts, fonts, mask, wireframe);
         }
 
         // 0. Live Outside Contour (drawn behind the object)

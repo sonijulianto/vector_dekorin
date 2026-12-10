@@ -7,13 +7,19 @@ pub enum ToolKind {
     Pick,
     Shape,
     Crop,
+    Knife,
+    VirtualSegmentDelete,
+    Eraser,
     Zoom,
     Freehand,
+    CalligraphicPen,
     Pen,
     Rectangle,
     Ellipse,
     Polygon,
     Text,
+    Table,
+    Dimension,
     Contour,
     InteractiveFill,
     Transparency,
@@ -27,13 +33,19 @@ impl ToolKind {
             ToolKind::Pick => "Pick Tool (Space)",
             ToolKind::Shape => "Shape Tool (F10)",
             ToolKind::Crop => "Crop Tool",
+            ToolKind::Knife => "Knife Tool (Slice Objects)",
+            ToolKind::VirtualSegmentDelete => "Virtual Segment Delete",
+            ToolKind::Eraser => "Eraser Tool (X)",
             ToolKind::Zoom => "Zoom Tool (Z)",
             ToolKind::Freehand => "Freehand Tool (F5)",
+            ToolKind::CalligraphicPen => "Artistic Media / Calligraphic Pen",
             ToolKind::Pen => "Pen / Bézier Tool",
             ToolKind::Rectangle => "Rectangle Tool (F6)",
             ToolKind::Ellipse => "Ellipse Tool (F7)",
             ToolKind::Polygon => "Polygon / Star Tool (Y)",
             ToolKind::Text => "Text Tool (F8)",
+            ToolKind::Table => "Table Tool (Grid)",
+            ToolKind::Dimension => "Parallel Dimension Tool",
             ToolKind::Contour => "Contour Tool",
             ToolKind::InteractiveFill => "Interactive Fill Tool (G)",
             ToolKind::Transparency => "Transparency Tool (Fountain Fade)",
@@ -446,8 +458,23 @@ pub fn apply_resize_drag(
         _ => (initial_bounds.y0 + initial_bounds.y1) / 2.0,
     };
 
-    // If unrotated Rectangle/Ellipse/Polygon, update exact ShapeKind dimensions directly
+    // If unrotated Paragraph Text, reflow frame_width_mm instead of distorting font glyphs!
     let rot = initial_obj.rotation_degrees().abs();
+    if rot < 0.01 {
+        if let ShapeKind::Text(ref init_td) = initial_obj.shape {
+            if init_td.frame_width_mm.is_some() {
+                let mut next_td = init_td.clone();
+                next_td.frame_width_mm = Some(new_w.max(10.0));
+                target.shape = ShapeKind::Text(next_td);
+                let cx = (x0 + x1) * 0.5;
+                let cy = (y0 + y1) * 0.5;
+                target.set_affine(Affine::translate((cx, cy)));
+                return;
+            }
+        }
+    }
+
+    // If unrotated Rectangle/Ellipse/Polygon, update exact ShapeKind dimensions directly
     if rot < 0.01
         && matches!(
             initial_obj.shape,
