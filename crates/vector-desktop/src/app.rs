@@ -309,6 +309,8 @@ pub struct VectorDekorinApp {
     find_replace_text: FindReplaceTextDialog,
     preflight_dialog_open: bool,
     workspace_theme: WorkspaceTheme,
+    glyphs_dialog_open: bool,
+    rename_page_dialog: Option<(usize, String)>,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -430,6 +432,8 @@ impl Default for VectorDekorinApp {
             workspace_theme: std::fs::read_to_string(app_data_dir().join("theme.txt"))
                 .map(|s| WorkspaceTheme::from_id(&s))
                 .unwrap_or(WorkspaceTheme::ModernDark),
+            glyphs_dialog_open: false,
+            rename_page_dialog: None,
         }
     }
 }
@@ -539,6 +543,21 @@ impl VectorDekorinApp {
                 self.flyout_active[7] = ToolKind::Spiral;
             } else if !cmd && i.key_pressed(Key::G) {
                 self.active_tool = ToolKind::InteractiveFill;
+            } else if !cmd && i.key_pressed(Key::M) {
+                if !self.selected_ids.is_empty() {
+                    let prev = self.doc.clone();
+                    for &id in &self.selected_ids {
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            let tl = t.style.solid_color().unwrap_or(Color::rgb(0, 174, 239));
+                            t.style.fill = Some(FillStyle::Mesh(vector_core::MeshFill {
+                                top_left: tl,
+                                ..vector_core::MeshFill::default()
+                            }));
+                        }
+                    }
+                    self.history.push_snapshot("Apply Mesh Fill", prev);
+                    self.status_message = "Applied 4-Corner Mesh Fill (edit corners in Object Properties)".to_string();
+                }
             } else if i.key_pressed(Key::F12) {
                 self.open_outline_pen_dialog();
             } else if shift && i.key_pressed(Key::F9) {
@@ -2254,6 +2273,35 @@ impl VectorDekorinApp {
                         self.select_all();
                         ui.close_menu();
                     }
+                    ui.menu_button("Select All By Type", |ui| {
+                        if ui.button("All Text Objects").clicked() {
+                            self.select_all_by_type(|o| matches!(o.shape, ShapeKind::Text(_)), "Text");
+                            ui.close_menu();
+                        }
+                        if ui.button("All Curves & Shapes").clicked() {
+                            self.select_all_by_type(
+                                |o| {
+                                    matches!(
+                                        o.shape,
+                                        ShapeKind::Path(_)
+                                            | ShapeKind::Rectangle { .. }
+                                            | ShapeKind::Ellipse { .. }
+                                            | ShapeKind::Polygon { .. }
+                                    )
+                                },
+                                "Curves & Shapes",
+                            );
+                            ui.close_menu();
+                        }
+                        if ui.button("All Bitmaps / Images").clicked() {
+                            self.select_all_by_type(|o| matches!(o.shape, ShapeKind::Bitmap(_)), "Bitmaps");
+                            ui.close_menu();
+                        }
+                        if ui.button("All PowerClips").clicked() {
+                            self.select_all_by_type(|o| !o.powerclip_contents.is_empty(), "PowerClips");
+                            ui.close_menu();
+                        }
+                    });
                     ui.separator();
                     if ui
                         .add_enabled(has_sel, egui::Button::new("Duplicate (Ctrl+D)"))
@@ -2402,6 +2450,43 @@ impl VectorDekorinApp {
                             }
                         }
                     });
+                });
+                ui.menu_button("Layout", |ui| {
+                    let cur = self.doc.active_page_index;
+                    let total = self.doc.pages.len();
+                    if ui.button("Insert Page After").clicked() {
+                        self.insert_page_after(cur);
+                        ui.close_menu();
+                    }
+                    if ui.button("Duplicate Current Page").clicked() {
+                        self.duplicate_page(cur);
+                        ui.close_menu();
+                    }
+                    if ui.button("Rename Current Page...").clicked() {
+                        let name = self.doc.pages[cur].name.clone();
+                        self.rename_page_dialog = Some((cur, name));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.add_enabled(cur > 0, egui::Button::new("Move Page Left")).clicked() {
+                        self.move_page(cur, cur - 1);
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(cur + 1 < total, egui::Button::new("Move Page Right"))
+                        .clicked()
+                    {
+                        self.move_page(cur, cur + 1);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(total > 1, egui::Button::new("Delete Current Page"))
+                        .clicked()
+                    {
+                        self.delete_page(cur);
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("Arrange", |ui| {
                     let has_sel = !self.selected_ids.is_empty();
@@ -2653,6 +2738,15 @@ impl VectorDekorinApp {
                         self.insert_code.text = "VD-2026".to_string();
                         self.insert_code.error = None;
                         self.insert_code.open = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("Special Character / Glyph...").clicked() {
+                        self.glyphs_dialog_open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Lorem Ipsum Paragraph").clicked() {
+                        self.insert_lorem_ipsum();
                         ui.close_menu();
                     }
                 });
@@ -4168,25 +4262,63 @@ impl VectorDekorinApp {
         egui::TopBottomPanel::bottom("bottom_bars").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let mut switch_to = None;
+                let mut page_action: Option<(&'static str, usize)> = None;
+                let total_pages = self.doc.pages.len();
                 for (idx, page) in self.doc.pages.iter().enumerate() {
                     let active = idx == self.doc.active_page_index;
-                    if ui.selectable_label(active, &page.name).clicked() {
+                    let resp = ui
+                        .selectable_label(active, &page.name)
+                        .on_hover_text("Click to switch page | Right-click for Page options");
+                    if resp.clicked() {
                         switch_to = Some(idx);
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Duplicate Page").clicked() {
+                            page_action = Some(("dup", idx));
+                            ui.close_menu();
+                        }
+                        if ui.button("Rename Page...").clicked() {
+                            page_action = Some(("rename", idx));
+                            ui.close_menu();
+                        }
+                        if idx > 0 && ui.button("Move Left").clicked() {
+                            page_action = Some(("left", idx));
+                            ui.close_menu();
+                        }
+                        if idx + 1 < total_pages && ui.button("Move Right").clicked() {
+                            page_action = Some(("right", idx));
+                            ui.close_menu();
+                        }
+                        if total_pages > 1 {
+                            ui.separator();
+                            if ui.button("Delete Page").clicked() {
+                                page_action = Some(("delete", idx));
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 }
                 if let Some(idx) = switch_to {
                     self.doc.active_page_index = idx;
                     self.selected_ids.clear();
                     self.canvas.zoom_to_page(&self.doc);
                 }
+                if let Some((act, idx)) = page_action {
+                    match act {
+                        "dup" => self.duplicate_page(idx),
+                        "rename" => {
+                            let name = self.doc.pages[idx].name.clone();
+                            self.rename_page_dialog = Some((idx, name));
+                        }
+                        "left" if idx > 0 => self.move_page(idx, idx - 1),
+                        "right" if idx + 1 < self.doc.pages.len() => self.move_page(idx, idx + 1),
+                        "delete" => self.delete_page(idx),
+                        _ => {}
+                    }
+                }
                 if ui.small_button("+").on_hover_text("Add Page").clicked() {
-                    let prev = self.doc.clone();
-                    let next_num = self.doc.pages.len() + 1;
-                    self.doc.pages.push(Page::new_a4(format!("Page {}", next_num)));
-                    self.doc.active_page_index = self.doc.pages.len() - 1;
-                    self.selected_ids.clear();
-                    self.history.push_snapshot("Add Page", prev);
-                    self.canvas.zoom_to_page(&self.doc);
+                    let cur = self.doc.active_page_index;
+                    self.insert_page_after(cur);
                 }
                 ui.separator();
                 // CorelDRAW Document Color Palette (all colors used in active page)
@@ -4810,6 +4942,7 @@ impl VectorDekorinApp {
                     ("A", "Spiral Tool (Symmetrical / Logarithmic)"),
                     ("F8", "Text Tool (Artistic & Paragraph)"),
                     ("G", "Interactive Fill (Gradient) Tool"),
+                    ("M", "Apply 4-Corner Mesh Fill to Selected"),
                     ("X", "Eraser Tool"),
                     ("F12", "Outline Pen Dialog"),
                 ],
@@ -5280,6 +5413,282 @@ impl VectorDekorinApp {
             });
         self.preflight_dialog_open = open;
     }
+
+    fn select_all_by_type<F>(&mut self, pred: F, label: &str)
+    where
+        F: Fn(&vector_core::VectorObject) -> bool,
+    {
+        let ids: Vec<Uuid> = self
+            .doc
+            .all_objects_iter()
+            .filter(|o| o.visible && !o.locked && pred(o))
+            .map(|o| o.id)
+            .collect();
+        let count = ids.len();
+        self.selected_ids = ids;
+        self.active_tool = ToolKind::Pick;
+        self.status_message = format!("Selected {} {} object(s)", count, label);
+    }
+
+    fn insert_page_after(&mut self, idx: usize) {
+        let prev = self.doc.clone();
+        let (w, h) = (
+            self.doc.pages[idx].width_mm,
+            self.doc.pages[idx].height_mm,
+        );
+        let next_num = self.doc.pages.len() + 1;
+        let insert_at = (idx + 1).min(self.doc.pages.len());
+        self.doc
+            .pages
+            .insert(insert_at, Page::new_custom(format!("Page {}", next_num), w, h));
+        self.doc.active_page_index = insert_at;
+        self.selected_ids.clear();
+        self.history.push_snapshot("Insert Page", prev);
+        self.canvas.zoom_to_page(&self.doc);
+        self.status_message = format!("Inserted Page {}", next_num);
+    }
+
+    fn duplicate_page(&mut self, idx: usize) {
+        if idx >= self.doc.pages.len() {
+            return;
+        }
+        let prev = self.doc.clone();
+        let mut cloned = self.doc.pages[idx].clone();
+        cloned.id = Uuid::new_v4();
+        cloned.name = format!("{} (Copy)", cloned.name);
+        for layer in &mut cloned.layers {
+            layer.id = Uuid::new_v4();
+            for obj in &mut layer.objects {
+                obj.id = Uuid::new_v4();
+            }
+        }
+        let insert_at = idx + 1;
+        self.doc.pages.insert(insert_at, cloned);
+        self.doc.active_page_index = insert_at;
+        self.selected_ids.clear();
+        self.history.push_snapshot("Duplicate Page", prev);
+        self.canvas.zoom_to_page(&self.doc);
+        self.status_message = format!("Duplicated page {}", idx + 1);
+    }
+
+    fn move_page(&mut self, from: usize, to: usize) {
+        if from >= self.doc.pages.len() || to >= self.doc.pages.len() || from == to {
+            return;
+        }
+        let prev = self.doc.clone();
+        let page = self.doc.pages.remove(from);
+        self.doc.pages.insert(to, page);
+        self.doc.active_page_index = to;
+        self.history.push_snapshot("Reorder Pages", prev);
+    }
+
+    fn delete_page(&mut self, idx: usize) {
+        if self.doc.pages.len() <= 1 || idx >= self.doc.pages.len() {
+            return;
+        }
+        let prev = self.doc.clone();
+        self.doc.pages.remove(idx);
+        self.doc.active_page_index = self.doc.active_page_index.min(self.doc.pages.len() - 1);
+        self.selected_ids.clear();
+        self.history.push_snapshot("Delete Page", prev);
+        self.canvas.zoom_to_page(&self.doc);
+        self.status_message = "Deleted page".to_string();
+    }
+
+    fn insert_lorem_ipsum(&mut self) {
+        let page = self.doc.active_page();
+        let cx = page.width_mm * 0.5;
+        let cy = page.height_mm * 0.5;
+        let mut obj = vector_core::VectorObject::new(
+            "Lorem Ipsum",
+            ShapeKind::Text(vector_core::TextData {
+                content: "Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua.".to_string(),
+                font_family: self.font_engine.default_family(),
+                font_size_mm: 6.0,
+                bold: false,
+                italic: false,
+                align: vector_core::TextAlign::Left,
+                line_height: 1.35,
+                letter_spacing_mm: 0.0,
+                frame_width_mm: Some(95.0),
+                on_path: None,
+            }),
+            cx,
+            cy,
+        );
+        obj.style.fill = Some(FillStyle::Solid(Color::rgb(30, 34, 42)));
+        obj.style.stroke = None;
+        let id = obj.id;
+        let prev = self.doc.clone();
+        self.doc.active_layer_mut().objects.push(obj);
+        self.history.push_snapshot("Insert Lorem Ipsum", prev);
+        self.selected_ids = vec![id];
+        self.status_message = "Inserted Lorem Ipsum paragraph text".to_string();
+    }
+
+    fn draw_glyphs_dialog(&mut self, ctx: &egui::Context) {
+        if !self.glyphs_dialog_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.glyphs_dialog_open = false;
+            return;
+        }
+        let glyphs: &[(&str, &str)] = &[
+            ("©", "Copyright"),
+            ("®", "Registered"),
+            ("™", "Trademark"),
+            ("•", "Bullet"),
+            ("★", "Filled Star"),
+            ("☆", "Outline Star"),
+            ("✓", "Checkmark"),
+            ("✗", "Cross"),
+            ("→", "Arrow Right"),
+            ("←", "Arrow Left"),
+            ("↑", "Arrow Up"),
+            ("↓", "Arrow Down"),
+            ("±", "Plus-Minus"),
+            ("×", "Multiply"),
+            ("÷", "Divide"),
+            ("°", "Degree"),
+            ("§", "Section"),
+            ("¶", "Pilcrow"),
+            ("€", "Euro"),
+            ("£", "Pound"),
+            ("¥", "Yen"),
+            ("Rp", "Rupiah"),
+            ("—", "Em Dash"),
+            ("…", "Ellipsis"),
+        ];
+        let mut open = self.glyphs_dialog_open;
+        let mut clicked_glyph: Option<&str> = None;
+        egui::Window::new("Insert Special Character / Glyph")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("Click any glyph to append to selected Text (or insert new Text):")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(6.0);
+                egui::Grid::new("glyphs_grid")
+                    .num_columns(6)
+                    .spacing([6.0, 6.0])
+                    .show(ui, |ui| {
+                        for (i, (sym, tip)) in glyphs.iter().enumerate() {
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(*sym).size(15.0))
+                                        .min_size(egui::vec2(44.0, 32.0)),
+                                )
+                                .on_hover_text(*tip)
+                                .clicked()
+                            {
+                                clicked_glyph = Some(*sym);
+                            }
+                            if (i + 1) % 6 == 0 {
+                                ui.end_row();
+                            }
+                        }
+                    });
+            });
+        self.glyphs_dialog_open = open;
+
+        if let Some(sym) = clicked_glyph {
+            let mut appended = false;
+            if self.selected_ids.len() == 1 {
+                let id = self.selected_ids[0];
+                if let Some(obj) = self.doc.find_object(id) {
+                    if matches!(obj.shape, ShapeKind::Text(_)) {
+                        let prev = self.doc.clone();
+                        if let Some(t) = self.doc.find_object_mut(id) {
+                            if let ShapeKind::Text(ref mut td) = t.shape {
+                                td.content.push_str(sym);
+                            }
+                        }
+                        self.history.push_snapshot("Insert Glyph", prev);
+                        appended = true;
+                    }
+                }
+            }
+            if !appended {
+                let page = self.doc.active_page();
+                let mut obj = vector_core::VectorObject::new(
+                    format!("Glyph {}", sym),
+                    ShapeKind::Text(vector_core::TextData {
+                        content: sym.to_string(),
+                        font_family: self.font_engine.default_family(),
+                        font_size_mm: 16.0,
+                        bold: false,
+                        italic: false,
+                        align: vector_core::TextAlign::Center,
+                        line_height: 1.2,
+                        letter_spacing_mm: 0.0,
+                        frame_width_mm: None,
+                        on_path: None,
+                    }),
+                    page.width_mm * 0.5,
+                    page.height_mm * 0.5,
+                );
+                obj.style.fill = Some(FillStyle::Solid(Color::BLACK));
+                obj.style.stroke = None;
+                let id = obj.id;
+                let prev = self.doc.clone();
+                self.doc.active_layer_mut().objects.push(obj);
+                self.history.push_snapshot("Insert Glyph", prev);
+                self.selected_ids = vec![id];
+            }
+            self.status_message = format!("Inserted glyph '{}'", sym);
+        }
+    }
+
+    fn draw_rename_page_dialog(&mut self, ctx: &egui::Context) {
+        let Some((idx, mut name)) = self.rename_page_dialog.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.rename_page_dialog = None;
+            return;
+        }
+        let mut keep = true;
+        let mut commit = false;
+        let mut cancel = false;
+        egui::Window::new("Rename Page")
+            .open(&mut keep)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let resp = ui.text_edit_singleline(&mut name);
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    commit = true;
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("OK").clicked() {
+                        commit = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if commit {
+            if idx < self.doc.pages.len() && !name.trim().is_empty() {
+                let prev = self.doc.clone();
+                self.doc.pages[idx].name = name.trim().to_string();
+                self.history.push_snapshot("Rename Page", prev);
+            }
+            self.rename_page_dialog = None;
+        } else if !keep || cancel {
+            self.rename_page_dialog = None;
+        } else {
+            self.rename_page_dialog = Some((idx, name));
+        }
+    }
 }
 
 impl eframe::App for VectorDekorinApp {
@@ -5302,7 +5711,9 @@ impl eframe::App for VectorDekorinApp {
             || self.shortcuts_dialog_open
             || self.print_merge.open
             || self.find_replace_text.open
-            || self.preflight_dialog_open;
+            || self.preflight_dialog_open
+            || self.glyphs_dialog_open
+            || self.rename_page_dialog.is_some();
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -5353,6 +5764,8 @@ impl eframe::App for VectorDekorinApp {
         self.draw_print_merge_dialog(ctx);
         self.draw_find_replace_text_dialog(ctx);
         self.draw_preflight_dialog(ctx);
+        self.draw_glyphs_dialog(ctx);
+        self.draw_rename_page_dialog(ctx);
         match self
             .welcome_screen
             .show(ctx, &self.recent_files, autosave_path().exists())

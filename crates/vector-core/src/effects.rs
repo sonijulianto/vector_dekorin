@@ -576,11 +576,13 @@ pub fn create_blend(
         FillStyle::Solid(c) => *c,
         FillStyle::Fountain(ff) => ff.start_color,
         FillStyle::Pattern(pat) => pat.foreground,
+        FillStyle::Mesh(m) => m.top_left,
     });
     let fill_b = obj_b.style.fill.as_ref().map(|f| match f {
         FillStyle::Solid(c) => *c,
         FillStyle::Fountain(ff) => ff.start_color,
         FillStyle::Pattern(pat) => pat.foreground,
+        FillStyle::Mesh(m) => m.top_left,
     });
 
     let mut children = Vec::with_capacity(steps);

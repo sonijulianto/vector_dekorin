@@ -13,7 +13,8 @@ use tiny_skia::{
 use vector_core::{
     build_block_shadow_object, build_live_contour_objects, build_stroke_arrowheads, BitmapData,
     Color, ContourDirection, Document, FillStyle, FontEngine, FountainKind, FountainTransparency,
-    GuidelineOrientation, LineJoin, PatternFill, PatternKind, ShapeKind, StrokeStyle, VectorObject,
+    GuidelineOrientation, LineJoin, MeshFill, PatternFill, PatternKind, ShapeKind, StrokeStyle,
+    VectorObject,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -515,8 +516,37 @@ impl TinySkiaRenderer {
                             .fill_path(&skia_path, &paint, FillRule::EvenOdd, obj_ts, mask);
                     }
                 }
+                FillStyle::Mesh(mesh) => {
+                    let grid_px: u32 = 48;
+                    let eff_op = opacity
+                        * obj
+                            .style
+                            .transparency
+                            .as_ref()
+                            .map(|ft| (ft.start_opacity + ft.end_opacity) * 0.5)
+                            .unwrap_or(1.0);
+                    if let Some(tile) = render_mesh_pixmap(mesh, grid_px, eff_op) {
+                        let bw = bounds.width().max(1.0) as f32;
+                        let bh = bounds.height().max(1.0) as f32;
+                        let mesh_ts = Transform::from_scale(bw / grid_px as f32, bh / grid_px as f32)
+                            .post_translate(bounds.x0 as f32, bounds.y0 as f32);
+                        let mut mesh_paint = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        mesh_paint.shader = SkiaPattern::new(
+                            tile.as_ref(),
+                            SpreadMode::Pad,
+                            FilterQuality::Bilinear,
+                            1.0,
+                            mesh_ts,
+                        );
+                        self.pixmap
+                            .fill_path(&skia_path, &mesh_paint, FillRule::EvenOdd, obj_ts, mask);
+                    }
+                }
             }
-            if !matches!(fill, FillStyle::Pattern(_)) {
+            if !matches!(fill, FillStyle::Pattern(_) | FillStyle::Mesh(_)) {
                 self.pixmap
                     .fill_path(&skia_path, &paint, FillRule::EvenOdd, obj_ts, mask);
             }
@@ -904,6 +934,29 @@ fn box_blur_rgba(data: &mut [u8], w: usize, h: usize, radius: usize) {
             data[out + 3] = (sums[3] / d) as u8;
         }
     }
+}
+
+fn render_mesh_pixmap(mesh: &MeshFill, size_px: u32, opacity: f32) -> Option<Pixmap> {
+    let n = size_px.max(4);
+    let mut pm = Pixmap::new(n, n)?;
+    let data = pm.data_mut();
+    let op = opacity.clamp(0.0, 1.0);
+    let denom = (n - 1).max(1) as f32;
+    for y in 0..n {
+        let v = y as f32 / denom;
+        for x in 0..n {
+            let u = x as f32 / denom;
+            let c = mesh.sample(u, v);
+            let a = ((c.a as f32 / 255.0) * op).clamp(0.0, 1.0);
+            let idx = ((y * n + x) * 4) as usize;
+            // tiny-skia Pixmap uses premultiplied RGBA8
+            data[idx] = (c.r as f32 * a).round() as u8;
+            data[idx + 1] = (c.g as f32 * a).round() as u8;
+            data[idx + 2] = (c.b as f32 * a).round() as u8;
+            data[idx + 3] = (a * 255.0).round() as u8;
+        }
+    }
+    Some(pm)
 }
 
 fn render_pattern_tile_pixmap(pat: &PatternFill, tile_px: u32) -> Option<Pixmap> {

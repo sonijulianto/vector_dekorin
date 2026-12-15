@@ -1461,6 +1461,13 @@ impl CanvasState {
                                                 ColorStop { offset: 1.0, color: pat.background },
                                             ],
                                         ),
+                                        Some(FillStyle::Mesh(m)) => (
+                                            FountainKind::Linear,
+                                            vec![
+                                                ColorStop { offset: 0.0, color: m.top_left },
+                                                ColorStop { offset: 1.0, color: m.bottom_right },
+                                            ],
+                                        ),
                                         None => (
                                             FountainKind::Linear,
                                             vec![

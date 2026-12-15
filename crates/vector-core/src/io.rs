@@ -649,6 +649,20 @@ fn write_svg_object(
             );
             format!("url(#{})", pid)
         }
+        Some(FillStyle::Mesh(m)) => {
+            let gid = format!("mesh_{}", *grad_idx);
+            *grad_idx += 1;
+            let mid = m.sample(0.5, 0.5);
+            let _ = writeln!(
+                defs,
+                r#"    <linearGradient id="{}" x1="0%" y1="0%" x2="100%" y2="100%"><stop offset="0%" stop-color="{}"/><stop offset="50%" stop-color="{}"/><stop offset="100%" stop-color="{}"/></linearGradient>"#,
+                gid,
+                m.top_left.to_hex(),
+                mid.to_hex(),
+                m.bottom_right.to_hex()
+            );
+            format!("url(#{})", gid)
+        }
     };
 
     let (stroke_attr, stroke_w, extra_stroke_attrs) = match &obj.style.stroke {
@@ -902,6 +916,7 @@ pub(crate) fn write_pdf_object(
         FillStyle::Solid(c) => *c,
         FillStyle::Fountain(ff) => ff.start_color,
         FillStyle::Pattern(pat) => pat.background,
+        FillStyle::Mesh(m) => m.sample(0.5, 0.5),
     });
     let stroke_style = obj.style.stroke.as_ref().filter(|s| s.width_mm > 0.0);
 

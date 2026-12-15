@@ -10,8 +10,8 @@ use vector_core::{
     ArrowheadStyle, BitmapAdjustOp, BlockShadow, Color, ContourCorner, ContourDirection,
     ContourEffect, CornerStyle, DistributeMode, Document, DropShadow, EllipseMode, EnvelopePreset,
     FillStyle, FontEngine, FountainFill, FountainKind, FountainTransparency, History, Layer,
-    LineCap, LineJoin, Node, PatternFill, PatternKind, ShapeKind, StrokeStyle, Style, SubPath,
-    TextAlign, TraceMode, TransformRepeatOp, VectorObject, VectorPath,
+    LineCap, LineJoin, MeshFill, Node, PatternFill, PatternKind, ShapeKind, StrokeStyle, Style,
+    SubPath, TextAlign, TraceMode, TransformRepeatOp, VectorObject, VectorPath,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -230,6 +230,7 @@ pub struct TransformDockerState {
     pub harmony_base_doc: Option<Document>,
     pub object_styles: Vec<ObjectStylePreset>,
     pub new_style_name: String,
+    pub object_search: String,
 }
 
 impl Default for TransformDockerState {
@@ -268,6 +269,7 @@ impl Default for TransformDockerState {
             harmony_base_doc: None,
             object_styles: load_object_styles(),
             new_style_name: String::new(),
+            object_search: String::new(),
         }
     }
 }
@@ -347,6 +349,17 @@ impl<'a> DockerContext<'a> {
             });
         });
         ui.separator();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.transform_state.object_search)
+                    .hint_text("Search objects...")
+                    .desired_width(155.0),
+            );
+            if !self.transform_state.object_search.is_empty() && ui.small_button("x").clicked() {
+                self.transform_state.object_search.clear();
+            }
+        });
+        let search_needle = self.transform_state.object_search.trim().to_lowercase();
 
         let mut toggle_layer_vis: Option<usize> = None;
         let mut toggle_layer_lock: Option<usize> = None;
@@ -458,6 +471,11 @@ impl<'a> DockerContext<'a> {
                 }
                 let obj_count = layer.objects.len();
                 for (oi, obj) in layer.objects.iter().enumerate().rev() {
+                    if !search_needle.is_empty()
+                        && !obj.name.to_lowercase().contains(&search_needle)
+                    {
+                        continue;
+                    }
                     let is_selected = self.selected_ids.contains(&obj.id);
                     ui.horizontal(|ui| {
                         ui.add_space(10.0);
@@ -853,6 +871,31 @@ impl<'a> DockerContext<'a> {
                         td.content = to_title_case(&td.content);
                         changed = true;
                     }
+                    if ui
+                        .small_button("Bullets")
+                        .on_hover_text("Toggle bullet list (•) on every line")
+                        .clicked()
+                    {
+                        let lines: Vec<&str> = td.content.lines().collect();
+                        let all_bulleted = !lines.is_empty()
+                            && lines.iter().all(|l| l.trim_start().starts_with("• ") || l.trim_start().starts_with("- "));
+                        let next_lines: Vec<String> = lines
+                            .into_iter()
+                            .map(|l| {
+                                if all_bulleted {
+                                    l.trim_start()
+                                        .strip_prefix("• ")
+                                        .or_else(|| l.trim_start().strip_prefix("- "))
+                                        .unwrap_or(l)
+                                        .to_string()
+                                } else {
+                                    format!("• {}", l.trim_start())
+                                }
+                            })
+                            .collect();
+                        td.content = next_lines.join("\n");
+                        changed = true;
+                    }
                 });
                 let mut is_para = td.frame_width_mm.is_some();
                 ui.horizontal(|ui| {
@@ -943,6 +986,7 @@ impl<'a> DockerContext<'a> {
                     }))
                 );
                 let is_pattern = matches!(obj.style.fill, Some(FillStyle::Pattern(_)));
+                let is_mesh = matches!(obj.style.fill, Some(FillStyle::Mesh(_)));
 
                 if ui.selectable_label(is_none, "None").clicked() && !is_none {
                     let prev = self.doc.clone();
@@ -1000,6 +1044,17 @@ impl<'a> DockerContext<'a> {
                         }));
                     }
                     self.history.push_snapshot("Pattern Fill", prev);
+                }
+                if ui.selectable_label(is_mesh, "Mesh").clicked() && !is_mesh {
+                    let prev = self.doc.clone();
+                    if let Some(t) = self.doc.find_object_mut(id) {
+                        let tl = t.style.solid_color().unwrap_or(Color::rgb(0, 174, 239));
+                        t.style.fill = Some(FillStyle::Mesh(MeshFill {
+                            top_left: tl,
+                            ..MeshFill::default()
+                        }));
+                    }
+                    self.history.push_snapshot("Mesh Fill", prev);
                 }
             });
 
@@ -1269,6 +1324,88 @@ impl<'a> DockerContext<'a> {
                         t.style.fill = Some(FillStyle::Pattern(pat));
                     }
                     self.history.push_snapshot("Edit Pattern Fill", prev);
+                }
+            }
+
+            if let Some(FillStyle::Mesh(mut mesh)) = obj.style.fill.clone() {
+                let mut changed = false;
+                ui.label(egui::RichText::new("4-Corner Mesh Fill (M):").small().weak());
+                let mut tl = [mesh.top_left.r, mesh.top_left.g, mesh.top_left.b];
+                let mut tr = [mesh.top_right.r, mesh.top_right.g, mesh.top_right.b];
+                let mut bl = [mesh.bottom_left.r, mesh.bottom_left.g, mesh.bottom_left.b];
+                let mut br = [mesh.bottom_right.r, mesh.bottom_right.g, mesh.bottom_right.b];
+                ui.horizontal(|ui| {
+                    ui.label("TL:");
+                    if ui.color_edit_button_srgb(&mut tl).changed() {
+                        mesh.top_left = Color::rgb(tl[0], tl[1], tl[2]);
+                        changed = true;
+                    }
+                    ui.label("TR:");
+                    if ui.color_edit_button_srgb(&mut tr).changed() {
+                        mesh.top_right = Color::rgb(tr[0], tr[1], tr[2]);
+                        changed = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("BL:");
+                    if ui.color_edit_button_srgb(&mut bl).changed() {
+                        mesh.bottom_left = Color::rgb(bl[0], bl[1], bl[2]);
+                        changed = true;
+                    }
+                    ui.label("BR:");
+                    if ui.color_edit_button_srgb(&mut br).changed() {
+                        mesh.bottom_right = Color::rgb(br[0], br[1], br[2]);
+                        changed = true;
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    for (name, c_tl, c_tr, c_bl, c_br) in [
+                        (
+                            "Aurora",
+                            Color::rgb(0, 174, 239),
+                            Color::rgb(123, 31, 162),
+                            Color::rgb(76, 175, 80),
+                            Color::rgb(233, 30, 99),
+                        ),
+                        (
+                            "Sunset",
+                            Color::rgb(255, 87, 34),
+                            Color::rgb(233, 30, 99),
+                            Color::rgb(255, 193, 7),
+                            Color::rgb(103, 58, 183),
+                        ),
+                        (
+                            "Gold Silk",
+                            Color::rgb(255, 243, 176),
+                            Color::rgb(212, 148, 22),
+                            Color::rgb(180, 115, 12),
+                            Color::rgb(255, 224, 102),
+                        ),
+                        (
+                            "Ocean",
+                            Color::rgb(0, 229, 255),
+                            Color::rgb(21, 101, 192),
+                            Color::rgb(0, 150, 136),
+                            Color::rgb(13, 71, 161),
+                        ),
+                    ] {
+                        if ui.small_button(name).clicked() {
+                            mesh = MeshFill {
+                                top_left: c_tl,
+                                top_right: c_tr,
+                                bottom_left: c_bl,
+                                bottom_right: c_br,
+                            };
+                            changed = true;
+                        }
+                    }
+                });
+                if changed {
+                    let prev = self.doc.clone();
+                    if let Some(t) = self.doc.find_object_mut(id) {
+                        t.style.fill = Some(FillStyle::Mesh(mesh));
+                    }
+                    self.history.push_snapshot("Edit Mesh Fill", prev);
                 }
             }
 
@@ -2667,6 +2804,11 @@ impl<'a> DockerContext<'a> {
                                 p.foreground.r,
                                 p.foreground.g,
                                 p.foreground.b,
+                            ),
+                            Some(FillStyle::Mesh(m)) => egui::Color32::from_rgb(
+                                m.top_left.r,
+                                m.top_left.g,
+                                m.top_left.b,
                             ),
                             None => egui::Color32::from_rgb(40, 42, 48),
                         };

@@ -630,6 +630,12 @@ fn collect_object_colors_rec(obj: &VectorObject, out: &mut Vec<crate::color::Col
                 push_unique(pat.foreground);
                 push_unique(pat.background);
             }
+            crate::shape::FillStyle::Mesh(m) => {
+                push_unique(m.top_left);
+                push_unique(m.top_right);
+                push_unique(m.bottom_left);
+                push_unique(m.bottom_right);
+            }
         }
     }
     if let Some(ref st) = obj.style.stroke {
@@ -696,6 +702,18 @@ fn replace_object_color_rec(
                     for st in &mut ff.stops {
                         if same_rgb(st.color, from) {
                             st.color = crate::color::Color::rgba(to.r, to.g, to.b, st.color.a);
+                            hit = true;
+                        }
+                    }
+                    if hit {
+                        count += 1;
+                    }
+                }
+                crate::shape::FillStyle::Mesh(m) => {
+                    let mut hit = false;
+                    for c in [&mut m.top_left, &mut m.top_right, &mut m.bottom_left, &mut m.bottom_right] {
+                        if same_rgb(*c, from) {
+                            *c = crate::color::Color::rgba(to.r, to.g, to.b, c.a);
                             hit = true;
                         }
                     }
@@ -1061,6 +1079,13 @@ fn shift_object_harmony_rec(
             crate::shape::FillStyle::Pattern(pat) => {
                 pat.foreground = shift_color_hsl(pat.foreground, hue_deg, sat_delta, light_delta);
                 pat.background = shift_color_hsl(pat.background, hue_deg, sat_delta, light_delta);
+                count += 1;
+            }
+            crate::shape::FillStyle::Mesh(m) => {
+                m.top_left = shift_color_hsl(m.top_left, hue_deg, sat_delta, light_delta);
+                m.top_right = shift_color_hsl(m.top_right, hue_deg, sat_delta, light_delta);
+                m.bottom_left = shift_color_hsl(m.bottom_left, hue_deg, sat_delta, light_delta);
+                m.bottom_right = shift_color_hsl(m.bottom_right, hue_deg, sat_delta, light_delta);
                 count += 1;
             }
         }

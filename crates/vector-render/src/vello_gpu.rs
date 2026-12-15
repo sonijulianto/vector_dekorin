@@ -461,6 +461,34 @@ impl VelloGpuRenderer {
                     }
                     scene.pop_layer();
                 }
+                FillStyle::Mesh(mesh) => {
+                    let eff_op = opacity
+                        * obj
+                            .style
+                            .transparency
+                            .as_ref()
+                            .map(|ft| (ft.start_opacity + ft.end_opacity) * 0.5)
+                            .unwrap_or(1.0);
+                    let cols = 12usize;
+                    let rows = 12usize;
+                    let bw = bounds.width().max(1.0);
+                    let bh = bounds.height().max(1.0);
+                    let cw = bw / cols as f64;
+                    let ch = bh / rows as f64;
+                    scene.push_clip_layer(Fill::EvenOdd, obj_aff, &vpath);
+                    for r in 0..rows {
+                        let v = (r as f32 + 0.5) / rows as f32;
+                        let y0 = bounds.y0 + r as f64 * ch;
+                        for c in 0..cols {
+                            let u = (c as f32 + 0.5) / cols as f32;
+                            let x0 = bounds.x0 + c as f64 * cw;
+                            let col = to_vello_color(mesh.sample(u, v), eff_op);
+                            let cell = vello::kurbo::Rect::new(x0, y0, x0 + cw + 0.2, y0 + ch + 0.2);
+                            scene.fill(Fill::NonZero, obj_aff, col, None, &cell);
+                        }
+                    }
+                    scene.pop_layer();
+                }
             }
         }
 

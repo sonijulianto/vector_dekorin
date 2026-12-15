@@ -44,8 +44,8 @@ pub use print::{
 pub use shape::{
     build_stroke_arrowheads, ArrowheadStyle, BitmapData, BlockShadow, ColorStop, ContourCorner,
     ContourDirection, ContourEffect, CornerStyle, DropShadow, EllipseMode, FillStyle,
-    FountainFill, FountainKind, FountainTransparency, LineCap, LineJoin, PatternFill, PatternKind,
-    ShapeKind, StrokeStyle, Style, TextAlign, TextData, TextOnPath, VectorObject,
+    FountainFill, FountainKind, FountainTransparency, LineCap, LineJoin, MeshFill, PatternFill,
+    PatternKind, ShapeKind, StrokeStyle, Style, TextAlign, TextData, TextOnPath, VectorObject,
 };
 pub use shaping::{
     apply_shaping, crop_active_page, erase_stroke_active_page, knife_cut_active_page,
@@ -835,5 +835,27 @@ mod tests {
         assert_eq!(report.text_count, 1);
         assert_eq!(report.curve_count, 1);
         assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn mesh_fill_bilinear_sampling_and_export_work() {
+        let mesh = MeshFill {
+            top_left: Color::rgb(255, 0, 0),
+            top_right: Color::rgb(0, 255, 0),
+            bottom_left: Color::rgb(0, 0, 255),
+            bottom_right: Color::rgb(255, 255, 0),
+        };
+        assert_eq!(mesh.sample(0.0, 0.0), Color::rgb(255, 0, 0));
+        assert_eq!(mesh.sample(1.0, 1.0), Color::rgb(255, 255, 0));
+        let mid = mesh.sample(0.5, 0.5);
+        assert!(mid.r > 100 && mid.g > 100);
+
+        let mut doc = Document::default();
+        let mut rect = VectorObject::new("Mesh Box", ShapeKind::rect(50.0, 40.0), 100.0, 100.0);
+        rect.style.fill = Some(FillStyle::Mesh(mesh));
+        doc.active_layer_mut().objects.push(rect);
+
+        let svg = export_svg(&doc, &FontEngine::default());
+        assert!(svg.contains("url(#mesh_"));
     }
 }

@@ -189,10 +189,49 @@ impl Default for PatternFill {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeshFill {
+    pub top_left: Color,
+    pub top_right: Color,
+    pub bottom_left: Color,
+    pub bottom_right: Color,
+}
+
+impl Default for MeshFill {
+    fn default() -> Self {
+        Self {
+            top_left: Color::rgb(0, 174, 239),
+            top_right: Color::rgb(123, 31, 162),
+            bottom_left: Color::rgb(255, 193, 7),
+            bottom_right: Color::rgb(233, 30, 99),
+        }
+    }
+}
+
+impl MeshFill {
+    /// Bilinearly interpolates the 4 corner colors at normalized `(u, v)` in `0.0..=1.0`.
+    pub fn sample(&self, u: f32, v: f32) -> Color {
+        let u = u.clamp(0.0, 1.0);
+        let v = v.clamp(0.0, 1.0);
+        let bilerp = |tl: u8, tr: u8, bl: u8, br: u8| -> u8 {
+            let top = tl as f32 + (tr as f32 - tl as f32) * u;
+            let bot = bl as f32 + (br as f32 - bl as f32) * u;
+            (top + (bot - top) * v).round().clamp(0.0, 255.0) as u8
+        };
+        Color::rgba(
+            bilerp(self.top_left.r, self.top_right.r, self.bottom_left.r, self.bottom_right.r),
+            bilerp(self.top_left.g, self.top_right.g, self.bottom_left.g, self.bottom_right.g),
+            bilerp(self.top_left.b, self.top_right.b, self.bottom_left.b, self.bottom_right.b),
+            bilerp(self.top_left.a, self.top_right.a, self.bottom_left.a, self.bottom_right.a),
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FillStyle {
     Solid(Color),
     Fountain(FountainFill),
     Pattern(PatternFill),
+    Mesh(MeshFill),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
