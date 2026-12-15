@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::color::Color;
 use crate::shape::VectorObject;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,6 +87,27 @@ pub struct Page {
     pub layers: Vec<Layer>,
     #[serde(default)]
     pub guidelines: Vec<Guideline>,
+    /// Optional page background color (None = white paper).
+    #[serde(default)]
+    pub background: Option<Color>,
+    /// Print bleed margin outside page trim box in mm (e.g. 3.0 mm).
+    #[serde(default = "default_bleed_mm")]
+    pub bleed_mm: f64,
+    #[serde(default)]
+    pub show_bleed: bool,
+    /// Inner safe margin inside page trim box in mm (e.g. 5.0 mm).
+    #[serde(default = "default_safe_margin_mm")]
+    pub safe_margin_mm: f64,
+    #[serde(default)]
+    pub show_safe_margin: bool,
+}
+
+fn default_bleed_mm() -> f64 {
+    3.0
+}
+
+fn default_safe_margin_mm() -> f64 {
+    5.0
 }
 
 impl Page {
@@ -103,6 +125,11 @@ impl Page {
             height_mm: height_mm.max(10.0),
             layers: vec![Layer::new("Layer 1")],
             guidelines: Vec::new(),
+            background: None,
+            bleed_mm: 3.0,
+            show_bleed: false,
+            safe_margin_mm: 5.0,
+            show_safe_margin: false,
         }
     }
 }

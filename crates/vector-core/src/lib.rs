@@ -12,10 +12,11 @@ pub mod shaping;
 pub mod text;
 
 pub use arrange::{
-    align_objects, apply_transform_repeat, build_selected_only_document, collect_document_colors,
-    distribute_objects, extract_powerclip, group_objects, mirror_objects, powerclip_inside,
-    reorder_object, replace_document_color, ungroup_object, AlignMode, DistributeMode, OrderOp,
-    TransformRepeatOp,
+    align_objects, apply_print_merge_to_document, apply_transform_repeat,
+    build_selected_only_document, collect_document_colors, distribute_objects, extract_powerclip,
+    group_objects, hsl_to_rgb, mirror_objects, parse_csv_merge, powerclip_inside, reorder_object,
+    replace_document_color, rgb_to_hsl, shift_document_color_harmony, ungroup_object, AlignMode,
+    CsvMergeData, DistributeMode, OrderOp, TransformRepeatOp,
 };
 pub use barcode::{generate_barcode_object, generate_qr_code_object};
 pub use color::{cmyk_palette, default_palette, Color};
@@ -23,13 +24,15 @@ pub use command::History;
 pub use document::{Document, Guideline, GuidelineOrientation, Layer, Page, SnapSettings, Unit};
 pub use effects::{
     apply_envelope_warp, attach_text_to_path, break_block_shadow_apart, break_contour_apart,
-    build_block_shadow_object, build_calligraphic_stroke_path, build_live_contour_objects,
-    build_parallel_dimension_object, build_table_object, create_blend, create_contour,
-    detach_text_from_path, fit_text_to_path, simplify_freehand_to_path, EnvelopePreset,
+    build_block_shadow_object, build_calligraphic_stroke_path, build_common_shape_object,
+    build_common_shape_path, build_live_contour_objects, build_parallel_dimension_object,
+    build_spiral_object, build_spiral_path, build_table_object, create_blend, create_contour,
+    detach_text_from_path, fit_text_to_path, sculpt_object_with_brush, simplify_freehand_to_path,
+    CommonShapePreset, EnvelopePreset, SpiralKind,
 };
 pub use io::{
-    apply_bitmap_effect, export_pdf, export_pdf_with_options, export_svg, import_bitmap,
-    import_cdr, import_svg, trace_bitmap_object, BitmapAdjustOp, TraceMode,
+    apply_bitmap_effect, export_dxf, export_pdf, export_pdf_with_options, export_svg,
+    import_bitmap, import_cdr, import_svg, trace_bitmap_object, BitmapAdjustOp, TraceMode,
 };
 pub use path::{Node, NodeKind, SubPath, VectorPath};
 pub use print::{
@@ -682,5 +685,116 @@ mod tests {
         let svg = export_svg(&loaded, &FontEngine::default());
         assert!(svg.contains("<pattern "));
         assert!(svg.contains("url(#pat_"));
+    }
+
+    #[test]
+    fn common_shapes_and_spiral_builders_work() {
+        for preset in CommonShapePreset::ALL {
+            let obj = build_common_shape_object(preset, 40.0, 30.0, 100.0, 100.0);
+            let b = obj.world_bounds();
+            assert!(b.width() > 20.0 && b.height() > 15.0, "failed preset {:?}", preset);
+        }
+
+        let sp_sym = build_spiral_object(SpiralKind::Symmetrical, 4, 50.0, 50.0, 50.0, 100.0, 100.0);
+        assert!(sp_sym.style.fill.is_none());
+        assert!(sp_sym.world_bounds().width() > 40.0);
+
+        let sp_log = build_spiral_object(SpiralKind::Logarithmic, 5, 70.0, 60.0, 40.0, 100.0, 100.0);
+        assert!(sp_log.world_bounds().width() > 45.0);
+    }
+
+    #[test]
+    fn sculpt_smooth_and_roughen_brush_work() {
+        let fonts = FontEngine::default();
+        let mut rect = VectorObject::new("Box", ShapeKind::rect(60.0, 40.0), 100.0, 100.0);
+        let hit_rough = sculpt_object_with_brush(&mut rect, &fonts, Point::new(70.0, 100.0), 15.0, 0.7, true);
+        assert!(hit_rough);
+        assert!(matches!(rect.shape, ShapeKind::Path(_)));
+
+        let hit_smooth = sculpt_object_with_brush(&mut rect, &fonts, Point::new(70.0, 100.0), 15.0, 0.7, false);
+        assert!(hit_smooth);
+    }
+
+    #[test]
+    fn print_merge_csv_replaces_placeholders_across_pages() {
+        let mut doc = Document::default();
+        let txt = VectorObject::new(
+            "Title",
+            ShapeKind::Text(TextData {
+                content: "Sertifikat untuk <<Nama>> (#<<No>>)".to_string(),
+                font_family: "Arial".to_string(),
+                font_size_mm: 10.0,
+                bold: true,
+                italic: false,
+                align: TextAlign::Center,
+                line_height: 1.2,
+                letter_spacing_mm: 0.0,
+                frame_width_mm: None,
+                on_path: None,
+            }),
+            100.0,
+            100.0,
+        );
+        doc.active_layer_mut().objects.push(txt);
+
+        let csv = parse_csv_merge("Nama,No\nSoni Julianto,001\nBudi Santoso,002\n");
+        assert_eq!(csv.headers, vec!["Nama", "No"]);
+        assert_eq!(csv.rows.len(), 2);
+
+        let merged = apply_print_merge_to_document(&doc, &csv);
+        assert_eq!(merged.pages.len(), 2);
+        if let ShapeKind::Text(ref td) = merged.pages[0].layers[0].objects[0].shape {
+            assert_eq!(td.content, "Sertifikat untuk Soni Julianto (#001)");
+        } else {
+            panic!("expected text");
+        }
+        if let ShapeKind::Text(ref td) = merged.pages[1].layers[0].objects[0].shape {
+            assert_eq!(td.content, "Sertifikat untuk Budi Santoso (#002)");
+        } else {
+            panic!("expected text");
+        }
+    }
+
+    #[test]
+    fn color_harmony_hue_saturation_shift_works() {
+        let mut doc = Document::default();
+        let mut rect = VectorObject::new("R", ShapeKind::rect(40.0, 40.0), 100.0, 100.0);
+        rect.style.fill = Some(FillStyle::Solid(Color::rgb(255, 0, 0)));
+        doc.active_layer_mut().objects.push(rect);
+
+        let changed = shift_document_color_harmony(&mut doc, 120.0, 0.0, 0.0);
+        assert!(changed >= 1);
+        if let Some(FillStyle::Solid(c)) = doc.active_layer_mut().objects[0].style.fill {
+            // Red (+120 deg hue) -> Green
+            assert!(c.g > 200 && c.r < 30 && c.b < 30, "got {:?}", c);
+        } else {
+            panic!("expected solid fill");
+        }
+    }
+
+    #[test]
+    fn dxf_export_and_page_background_bleed_work() {
+        let mut doc = Document::default();
+        doc.active_page_mut().background = Some(Color::rgb(245, 240, 220));
+        doc.active_page_mut().bleed_mm = 3.0;
+        doc.active_page_mut().show_bleed = true;
+        doc.active_page_mut().safe_margin_mm = 6.0;
+        doc.active_page_mut().show_safe_margin = true;
+
+        let rect = VectorObject::new("Cut Box", ShapeKind::rect(50.0, 30.0), 100.0, 100.0);
+        doc.active_layer_mut().objects.push(rect);
+
+        let json = doc.to_vdek_json().expect("serialize");
+        let loaded = Document::from_vdek_json(&json).expect("deserialize");
+        assert_eq!(loaded.active_page().background, Some(Color::rgb(245, 240, 220)));
+        assert!(loaded.active_page().show_bleed);
+        assert!(loaded.active_page().show_safe_margin);
+
+        let svg = export_svg(&loaded, &FontEngine::default());
+        assert!(svg.contains("#F5F0DC"));
+
+        let dxf = export_dxf(&loaded, &FontEngine::default());
+        assert!(dxf.contains("LWPOLYLINE"));
+        assert!(dxf.contains("EOF"));
     }
 }

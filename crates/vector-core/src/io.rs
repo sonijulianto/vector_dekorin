@@ -491,6 +491,15 @@ pub fn export_svg(doc: &Document, fonts: &FontEngine) -> String {
     if !defs.is_empty() {
         let _ = writeln!(out, "  <defs>\n{}  </defs>", defs);
     }
+    if let Some(bg) = page.background {
+        let _ = writeln!(
+            out,
+            r#"  <rect x="0" y="0" width="{:.2}" height="{:.2}" fill="{}"/>"#,
+            page.width_mm,
+            page.height_mm,
+            bg.to_hex()
+        );
+    }
     out.push_str(&body);
     out.push_str("</svg>\n");
     out
@@ -779,6 +788,21 @@ pub fn export_pdf_with_options(
         content.end_path();
     }
 
+    if let Some(bg) = page.background {
+        let bx = (margin - bleed) as f32 * MM_TO_PT;
+        let by = (margin - bleed) as f32 * MM_TO_PT;
+        let bw = (page.width_mm + bleed * 2.0) as f32 * MM_TO_PT;
+        let bh = (page.height_mm + bleed * 2.0) as f32 * MM_TO_PT;
+        if use_cmyk {
+            let (c, m, y, k) = bg.to_cmyk();
+            content.set_fill_cmyk(c, m, y, k);
+        } else {
+            content.set_fill_rgb(bg.r as f32 / 255.0, bg.g as f32 / 255.0, bg.b as f32 / 255.0);
+        }
+        content.rect(bx, by, bw, bh);
+        content.fill_nonzero();
+    }
+
     for obj in doc.all_objects_iter() {
         write_pdf_object(obj, shift, media_h_mm, fonts, use_cmyk, &mut content);
     }
@@ -1006,4 +1030,92 @@ pub(crate) fn write_pdf_object(
             }
         }
     }
+}
+
+/// Exports the active page of `doc` to an AutoCAD R12/R2000 ASCII `.dxf` string (in mm)
+/// ready for cutting plotters, laser cutters, and CNC routers.
+pub fn export_dxf(doc: &Document, fonts: &FontEngine) -> String {
+    let page = doc.active_page();
+    let page_h = page.height_mm;
+    let mut out = String::new();
+    out.push_str("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n");
+    out.push_str("0\nSECTION\n2\nENTITIES\n");
+
+    fn emit_dxf_obj(
+        obj: &VectorObject,
+        parent_aff: Affine,
+        page_h: f64,
+        layer_name: &str,
+        fonts: &FontEngine,
+        out: &mut String,
+    ) {
+        if !obj.visible {
+            return;
+        }
+        let aff = parent_aff * obj.affine();
+        if let ShapeKind::Group(ref children) = obj.shape {
+            for c in children {
+                emit_dxf_obj(c, aff, page_h, layer_name, fonts, out);
+            }
+            return;
+        }
+        if matches!(obj.shape, ShapeKind::Bitmap(_)) {
+            return;
+        }
+        let mut path = match &obj.shape {
+            ShapeKind::Text(td) => fonts.text_to_local_path(td),
+            _ => obj.shape.to_local_path(),
+        };
+        path.apply_affine(aff);
+
+        let mut pts: Vec<Point> = Vec::new();
+        let flush_poly = |pts: &mut Vec<Point>, closed: bool, out: &mut String| {
+            if pts.len() >= 2 {
+                let _ = write!(
+                    out,
+                    "0\nLWPOLYLINE\n8\n{}\n90\n{}\n70\n{}\n",
+                    layer_name,
+                    pts.len(),
+                    if closed { 1 } else { 0 }
+                );
+                for p in pts.iter() {
+                    let _ = write!(out, "10\n{:.4}\n20\n{:.4}\n", p.x, page_h - p.y);
+                }
+            }
+            pts.clear();
+        };
+
+        kurbo::flatten(path.elements().iter().copied(), 0.15, |el| match el {
+            PathEl::MoveTo(p) => {
+                flush_poly(&mut pts, false, out);
+                pts.push(p);
+            }
+            PathEl::LineTo(p) => {
+                pts.push(p);
+            }
+            PathEl::ClosePath => {
+                flush_poly(&mut pts, true, out);
+            }
+            _ => {}
+        });
+        flush_poly(&mut pts, false, out);
+    }
+
+    for layer in &page.layers {
+        if !layer.visible {
+            continue;
+        }
+        let lname: String = layer
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let lname = if lname.is_empty() { "0".to_string() } else { lname };
+        for obj in &layer.objects {
+            emit_dxf_obj(obj, Affine::IDENTITY, page_h, &lname, fonts, &mut out);
+        }
+    }
+
+    out.push_str("0\nENDSEC\n0\nEOF\n");
+    out
 }

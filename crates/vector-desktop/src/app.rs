@@ -33,6 +33,7 @@ enum ExportFormat {
     Jpg,
     Svg,
     Pdf,
+    Dxf,
 }
 
 struct ExportDialog {
@@ -69,7 +70,7 @@ enum InsertCodeKind {
 
 const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
     &[ToolKind::Pick],
-    &[ToolKind::Shape],
+    &[ToolKind::Shape, ToolKind::Smooth, ToolKind::Roughen],
     &[
         ToolKind::Crop,
         ToolKind::Knife,
@@ -77,19 +78,43 @@ const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
         ToolKind::Eraser,
     ],
     &[ToolKind::Zoom],
-    &[ToolKind::Freehand, ToolKind::CalligraphicPen, ToolKind::Pen],
+    &[
+        ToolKind::Freehand,
+        ToolKind::TwoPointLine,
+        ToolKind::BSpline,
+        ToolKind::CalligraphicPen,
+        ToolKind::Pen,
+    ],
     &[ToolKind::Rectangle],
     &[ToolKind::Ellipse],
-    &[ToolKind::Polygon],
+    &[ToolKind::Polygon, ToolKind::Spiral, ToolKind::CommonShape],
     &[ToolKind::Text, ToolKind::Table, ToolKind::Dimension],
-    &[ToolKind::Contour],
+    &[ToolKind::Contour, ToolKind::DropShadow],
     &[
         ToolKind::InteractiveFill,
         ToolKind::Transparency,
         ToolKind::SmartFill,
     ],
-    &[ToolKind::Eyedropper],
+    &[ToolKind::Eyedropper, ToolKind::AttributesEyedropper],
 ];
+
+struct PrintMergeDialog {
+    open: bool,
+    csv_text: String,
+    file_label: String,
+    use_cmyk: bool,
+}
+
+impl Default for PrintMergeDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            csv_text: "Nama,Jabatan,Nomor\nSoni Julianto,Desainer Utama,001\nBudi Santoso,Manajer Produksi,002\nAni Wijaya,Staf Kreatif,003\n".to_string(),
+            file_label: "(Sample CSV — klik Load CSV untuk impor file)".to_string(),
+            use_cmyk: false,
+        }
+    }
+}
 
 struct CopyPropsDialog {
     open: bool,
@@ -260,6 +285,7 @@ pub struct VectorDekorinApp {
     active_tab_idx: usize,
     shortcuts_dialog_open: bool,
     shortcuts_filter: String,
+    print_merge: PrintMergeDialog,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -326,6 +352,8 @@ impl Default for VectorDekorinApp {
                 DockerTab::AlignDistribute,
                 DockerTab::Transformations,
                 DockerTab::Symbols,
+                DockerTab::ColorHarmony,
+                DockerTab::Styles,
             ]),
             current_file: None,
             status_message: "Ready".to_string(),
@@ -373,6 +401,7 @@ impl Default for VectorDekorinApp {
             active_tab_idx: 0,
             shortcuts_dialog_open: false,
             shortcuts_filter: String::new(),
+            print_merge: PrintMergeDialog::default(),
         }
     }
 }
@@ -474,6 +503,10 @@ impl VectorDekorinApp {
                 self.active_tool = ToolKind::Text;
             } else if !cmd && i.key_pressed(Key::Y) {
                 self.active_tool = ToolKind::Polygon;
+                self.flyout_active[7] = ToolKind::Polygon;
+            } else if !cmd && i.key_pressed(Key::A) {
+                self.active_tool = ToolKind::Spiral;
+                self.flyout_active[7] = ToolKind::Spiral;
             } else if !cmd && i.key_pressed(Key::G) {
                 self.active_tool = ToolKind::InteractiveFill;
             } else if i.key_pressed(Key::F12) {
@@ -1008,6 +1041,7 @@ impl VectorDekorinApp {
                     ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Jpg, "JPG");
                     ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Svg, "SVG");
                     ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Pdf, "PDF");
+                    ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Dxf, "DXF");
                 });
                 ui.separator();
 
@@ -1054,6 +1088,9 @@ impl VectorDekorinApp {
                     ExportFormat::Svg => {
                         ui.label("Exports vector paths, gradients, and opacity in mm.");
                     }
+                    ExportFormat::Dxf => {
+                        ui.label("Exports AutoCAD DXF polylines (mm) for laser cutting, CNC & cutting plotters.");
+                    }
                 }
 
                 ui.separator();
@@ -1070,14 +1107,30 @@ impl VectorDekorinApp {
                 );
 
                 ui.add_space(8.0);
+                let mut do_batch = false;
                 ui.horizontal(|ui| {
                     if ui.button("Export...").clicked() {
                         do_export = true;
+                    }
+                    if self.doc.pages.len() > 1
+                        && matches!(
+                            self.export_dialog.format,
+                            ExportFormat::Png | ExportFormat::Jpg | ExportFormat::Svg | ExportFormat::Dxf
+                        )
+                        && ui
+                            .button(format!("Batch Export All {} Pages...", self.doc.pages.len()))
+                            .clicked()
+                    {
+                        do_batch = true;
                     }
                     if ui.button("Cancel").clicked() {
                         self.export_dialog.open = false;
                     }
                 });
+                if do_batch {
+                    self.export_dialog.open = false;
+                    self.batch_export_all_pages();
+                }
             });
 
         if !open {
@@ -1095,6 +1148,7 @@ impl VectorDekorinApp {
             ExportFormat::Jpg => ("jpg", "JPEG Image"),
             ExportFormat::Svg => ("svg", "Scalable Vector Graphics"),
             ExportFormat::Pdf => ("pdf", "PDF Document"),
+            ExportFormat::Dxf => ("dxf", "AutoCAD DXF (Laser / CNC)"),
         };
 
         let Some(path) = rfd::FileDialog::new()
@@ -1130,6 +1184,7 @@ impl VectorDekorinApp {
                 self.export_dialog.pdf_bleed_mm,
                 self.export_dialog.pdf_crop_marks,
             )),
+            ExportFormat::Dxf => Ok(vector_core::export_dxf(target_doc, &self.font_engine).into_bytes()),
         };
 
         match result {
@@ -1141,6 +1196,59 @@ impl VectorDekorinApp {
                 self.status_message = format!("Export error: {}", e);
             }
         }
+    }
+
+    fn batch_export_all_pages(&mut self) {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let ext = match self.export_dialog.format {
+            ExportFormat::Png => "png",
+            ExportFormat::Jpg => "jpg",
+            ExportFormat::Svg => "svg",
+            ExportFormat::Dxf => "dxf",
+            ExportFormat::Pdf => "pdf",
+        };
+        let mut exported = 0usize;
+        for idx in 0..self.doc.pages.len() {
+            let mut single = self.doc.clone();
+            single.active_page_index = idx;
+            let page_name: String = single.pages[idx]
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect();
+            let file_path = folder.join(format!("page_{:02}_{}.{}", idx + 1, page_name, ext));
+            let res: Result<Vec<u8>, String> = match self.export_dialog.format {
+                ExportFormat::Png => export_png_bytes(
+                    &single,
+                    &self.font_engine,
+                    self.export_dialog.dpi,
+                    self.export_dialog.transparent_png,
+                ),
+                ExportFormat::Jpg => export_jpg_bytes(&single, &self.font_engine, self.export_dialog.dpi),
+                ExportFormat::Svg => Ok(export_svg(&single, &self.font_engine).into_bytes()),
+                ExportFormat::Dxf => Ok(vector_core::export_dxf(&single, &self.font_engine).into_bytes()),
+                ExportFormat::Pdf => Ok(export_pdf_with_options(
+                    &single,
+                    &self.font_engine,
+                    self.export_dialog.pdf_cmyk,
+                    self.export_dialog.pdf_bleed_mm,
+                    self.export_dialog.pdf_crop_marks,
+                )),
+            };
+            if let Ok(bytes) = res {
+                if std::fs::write(&file_path, bytes).is_ok() {
+                    exported += 1;
+                }
+            }
+        }
+        self.status_message = format!(
+            "Batch exported {} page(s) as .{} to {}",
+            exported,
+            ext,
+            folder.display()
+        );
     }
 
     fn delete_selected(&mut self) {
@@ -2032,6 +2140,10 @@ impl VectorDekorinApp {
                         self.print_dialog.open_dialog();
                         ui.close_menu();
                     }
+                    if ui.button("Print Merge / Mail Merge (CSV)...").clicked() {
+                        self.print_merge.open = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("Edit", |ui| {
                     if ui
@@ -2144,6 +2256,46 @@ impl VectorDekorinApp {
                     ui.separator();
                     ui.checkbox(&mut self.doc.snap.show_grid, "Show Grid");
                     ui.checkbox(&mut self.doc.snap.snap_to_grid, "Snap to Grid");
+                    ui.separator();
+                    {
+                        let page = self.doc.active_page_mut();
+                        ui.checkbox(&mut page.show_bleed, "Show Bleed Box (Red)");
+                        if page.show_bleed {
+                            ui.horizontal(|ui| {
+                                ui.label("Bleed:");
+                                ui.add(
+                                    egui::DragValue::new(&mut page.bleed_mm)
+                                        .speed(0.5)
+                                        .range(0.5..=25.0)
+                                        .suffix(" mm"),
+                                );
+                            });
+                        }
+                        ui.checkbox(&mut page.show_safe_margin, "Show Safe Margin (Blue)");
+                        if page.show_safe_margin {
+                            ui.horizontal(|ui| {
+                                ui.label("Margin:");
+                                ui.add(
+                                    egui::DragValue::new(&mut page.safe_margin_mm)
+                                        .speed(0.5)
+                                        .range(1.0..=40.0)
+                                        .suffix(" mm"),
+                                );
+                            });
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label("Page BG:");
+                            let bg = page.background.unwrap_or(Color::WHITE);
+                            let mut rgb = [bg.r, bg.g, bg.b];
+                            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                                page.background = Some(Color::rgb(rgb[0], rgb[1], rgb[2]));
+                            }
+                            if page.background.is_some() && ui.small_button("White").clicked() {
+                                page.background = None;
+                            }
+                        });
+                    }
+                    ui.separator();
                     ui.checkbox(
                         &mut self.doc.snap.snap_to_objects,
                         "Smart Guides (Snap to Objects)",
@@ -2568,6 +2720,197 @@ impl VectorDekorinApp {
                 ui.separator();
                 ui.label(
                     egui::RichText::new("Drag between two points to draw a dimension line with measurement.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::Spiral {
+                ui.label(egui::RichText::new("Spiral Tool (A):").strong());
+                ui.add(
+                    egui::DragValue::new(&mut self.canvas.spiral_revolutions)
+                        .range(1..=20)
+                        .prefix("Revs: "),
+                );
+                ui.selectable_value(
+                    &mut self.canvas.spiral_kind,
+                    vector_core::SpiralKind::Symmetrical,
+                    "Symmetrical",
+                );
+                ui.selectable_value(
+                    &mut self.canvas.spiral_kind,
+                    vector_core::SpiralKind::Logarithmic,
+                    "Logarithmic",
+                );
+                if self.canvas.spiral_kind == vector_core::SpiralKind::Logarithmic {
+                    ui.add(
+                        egui::DragValue::new(&mut self.canvas.spiral_expansion_pct)
+                            .range(1.0..=100.0)
+                            .prefix("Expand: ")
+                            .suffix("%"),
+                    );
+                }
+                return;
+            }
+            if self.active_tool == ToolKind::CommonShape {
+                ui.label(egui::RichText::new("Common Shapes:").strong());
+                egui::ComboBox::from_id_salt("common_shape_preset_combo")
+                    .selected_text(self.canvas.common_shape_preset.label())
+                    .width(155.0)
+                    .show_ui(ui, |ui| {
+                        for preset in vector_core::CommonShapePreset::ALL {
+                            ui.selectable_value(
+                                &mut self.canvas.common_shape_preset,
+                                preset,
+                                preset.label(),
+                            );
+                        }
+                    });
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Drag on canvas to draw the selected shape.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::DropShadow {
+                ui.label(egui::RichText::new("Interactive Drop Shadow:").strong());
+                if self.selected_ids.len() == 1 {
+                    let id = self.selected_ids[0];
+                    if let Some(obj) = self.doc.find_object(id).cloned() {
+                        let mut ds = obj.style.shadow.clone().unwrap_or(vector_core::DropShadow {
+                            color: Color::rgba(0, 0, 0, 140),
+                            offset_x_mm: 3.0,
+                            offset_y_mm: 3.0,
+                            blur_mm: 2.5,
+                        });
+                        let mut changed = false;
+                        if ui
+                            .add(egui::DragValue::new(&mut ds.offset_x_mm).speed(0.2).range(-100.0..=100.0).prefix("X: ").suffix(" mm"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut ds.offset_y_mm).speed(0.2).range(-100.0..=100.0).prefix("Y: ").suffix(" mm"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::DragValue::new(&mut ds.blur_mm).speed(0.2).range(0.0..=25.0).prefix("Blur: ").suffix(" mm"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        let mut col = [ds.color.r, ds.color.g, ds.color.b];
+                        if ui.color_edit_button_srgb(&mut col).changed() {
+                            ds.color = Color::rgba(col[0], col[1], col[2], ds.color.a);
+                            changed = true;
+                        }
+                        if changed {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.shadow = Some(ds);
+                            }
+                            self.history.push_snapshot("Edit Drop Shadow", prev);
+                        }
+                        if obj.style.shadow.is_some() && ui.button("Remove Shadow").clicked() {
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.shadow = None;
+                            }
+                            self.history.push_snapshot("Remove Drop Shadow", prev);
+                        }
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Drag from any object on canvas to cast an interactive drop shadow.")
+                            .weak()
+                            .small(),
+                    );
+                }
+                return;
+            }
+            if self.active_tool == ToolKind::TwoPointLine {
+                ui.label(egui::RichText::new("2-Point Line Tool:").strong());
+                ui.label(
+                    egui::RichText::new("Drag between 2 points to draw a straight line (hold Shift to snap 15 deg).")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::BSpline {
+                ui.label(egui::RichText::new("B-Spline Tool:").strong());
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Click points to shape smooth curve ({} pts) — Double-click or Enter to finish, Esc to cancel.",
+                        self.canvas.bspline_points.len()
+                    ))
+                    .weak()
+                    .small(),
+                );
+                if self.canvas.bspline_points.len() >= 2 && ui.button("Finish Curve").clicked() {
+                    self.canvas.commit_bspline(
+                        &mut self.doc,
+                        &mut self.history,
+                        &mut self.selected_ids,
+                        &mut self.active_tool,
+                    );
+                }
+                return;
+            }
+            if self.active_tool == ToolKind::AttributesEyedropper {
+                ui.label(egui::RichText::new("Attributes Eyedropper:").strong());
+                if self.canvas.sampled_attr_style.is_some() {
+                    ui.label(
+                        egui::RichText::new("Style sampled! Click any object to apply (Shift+Click to re-sample).")
+                            .color(Color32::from_rgb(129, 199, 132)),
+                    );
+                    if ui.small_button("Reset Sample").clicked() {
+                        self.canvas.sampled_attr_style = None;
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new("Click any object on canvas to copy its Fill + Outline + Shadow + Font.")
+                            .weak()
+                            .small(),
+                    );
+                }
+                return;
+            }
+            if matches!(self.active_tool, ToolKind::Smooth | ToolKind::Roughen) {
+                let title = if self.active_tool == ToolKind::Roughen {
+                    "Roughen Brush:"
+                } else {
+                    "Smooth Brush:"
+                };
+                ui.label(egui::RichText::new(title).strong());
+                ui.add(
+                    egui::DragValue::new(&mut self.canvas.sculpt_radius_mm)
+                        .speed(0.5)
+                        .range(2.0..=60.0)
+                        .prefix("Radius: ")
+                        .suffix(" mm"),
+                );
+                let mut str_pct = (self.canvas.sculpt_strength * 100.0).round();
+                if ui
+                    .add(
+                        egui::DragValue::new(&mut str_pct)
+                            .speed(1.0)
+                            .range(5.0..=100.0)
+                            .prefix("Strength: ")
+                            .suffix("%"),
+                    )
+                    .changed()
+                {
+                    self.canvas.sculpt_strength = (str_pct / 100.0).clamp(0.05, 1.0);
+                }
+                ui.separator();
+                ui.label(
+                    egui::RichText::new("Brush along an object's edge to sculpt it.")
                         .weak()
                         .small(),
                 );
@@ -3783,13 +4126,27 @@ impl VectorDekorinApp {
             });
             ui.separator();
             ui.horizontal(|ui| {
-                let (cx, cy) = (self.canvas.cursor_world_mm.x, self.canvas.cursor_world_mm.y);
+                let ox = self.canvas.ruler_origin_mm.x;
+                let oy = self.canvas.ruler_origin_mm.y;
+                let (cx, cy) = (
+                    self.canvas.cursor_world_mm.x - ox,
+                    self.canvas.cursor_world_mm.y - oy,
+                );
                 let coord_label = match self.doc.unit {
                     Unit::Millimeters => format!("({:.1}, {:.1}) mm", cx, cy),
                     Unit::Centimeters => format!("({:.2}, {:.2}) cm", cx / 10.0, cy / 10.0),
                     Unit::Pixels => format!("({:.0}, {:.0}) px", cx * 96.0 / 25.4, cy * 96.0 / 25.4),
                 };
                 ui.label(coord_label);
+                if ox.abs() > 1e-3 || oy.abs() > 1e-3 {
+                    if ui
+                        .small_button(format!("Origin ({:.0},{:.0}) x", ox, oy))
+                        .on_hover_text("Click to reset Ruler Origin back to (0,0)")
+                        .clicked()
+                    {
+                        self.canvas.ruler_origin_mm = kurbo::Point::ZERO;
+                    }
+                }
                 ui.separator();
                 if self.selected_ids.len() > 1 {
                     ui.label(format!("{} objects selected", self.selected_ids.len()));
@@ -4354,6 +4711,7 @@ impl VectorDekorinApp {
                     ("F6", "Rectangle Tool"),
                     ("F7", "Ellipse Tool"),
                     ("Y", "Polygon / Star Tool"),
+                    ("A", "Spiral Tool (Symmetrical / Logarithmic)"),
                     ("F8", "Text Tool (Artistic & Paragraph)"),
                     ("G", "Interactive Fill (Gradient) Tool"),
                     ("X", "Eraser Tool"),
@@ -4473,6 +4831,196 @@ impl VectorDekorinApp {
             });
         self.shortcuts_dialog_open = open;
     }
+
+    fn draw_print_merge_dialog(&mut self, ctx: &egui::Context) {
+        if !self.print_merge.open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.print_merge.open = false;
+            return;
+        }
+        let mut open = self.print_merge.open;
+        let parsed = vector_core::parse_csv_merge(&self.print_merge.csv_text);
+        let mut insert_field: Option<String> = None;
+        let mut do_generate_pages = false;
+        let mut do_export_pdf = false;
+
+        egui::Window::new("Print Merge / Mail Merge (CSV)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("Load CSV File...").clicked() {
+                        if let Some(path) = rfd::FileDialog::new()
+                            .add_filter("CSV", &["csv", "txt"])
+                            .pick_file()
+                        {
+                            if let Ok(content) = std::fs::read_to_string(&path) {
+                                self.print_merge.csv_text = content;
+                                self.print_merge.file_label = path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("data.csv")
+                                    .to_string();
+                            }
+                        }
+                    }
+                    ui.label(egui::RichText::new(&self.print_merge.file_label).small().weak());
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("Data CSV (baris pertama = nama kolom, pemisah koma atau titik koma):")
+                        .small(),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("print_merge_csv_scroll")
+                    .max_height(140.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.print_merge.csv_text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(6),
+                        );
+                    });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Kolom Terdeteksi ({} kolom, {} baris) — klik untuk sisipkan ke kanvas:",
+                        parsed.headers.len(),
+                        parsed.rows.len()
+                    ))
+                    .strong(),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if parsed.headers.is_empty() {
+                        ui.label(egui::RichText::new("(Belum ada kolom CSV)").small().weak());
+                    } else {
+                        for h in &parsed.headers {
+                            if ui.button(format!("+ <<{}>>", h)).clicked() {
+                                insert_field = Some(h.clone());
+                            }
+                        }
+                    }
+                });
+
+                if !parsed.rows.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("Preview Baris Pertama:").small().weak());
+                    let preview_str: String = parsed
+                        .headers
+                        .iter()
+                        .enumerate()
+                        .map(|(i, h)| {
+                            let v = parsed.rows[0].get(i).map(|s| s.as_str()).unwrap_or("");
+                            format!("<<{}>> = {}", h, v)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("  |  ");
+                    ui.label(egui::RichText::new(preview_str).monospace().small());
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.checkbox(&mut self.print_merge.use_cmyk, "Export PDF dalam mode CMYK");
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let can_merge = !parsed.headers.is_empty() && !parsed.rows.is_empty();
+                    if ui
+                        .add_enabled(
+                            can_merge,
+                            egui::Button::new(format!(
+                                "Generate {} Merged Pages (New Tab)",
+                                parsed.rows.len()
+                            )),
+                        )
+                        .clicked()
+                    {
+                        do_generate_pages = true;
+                    }
+                    if ui
+                        .add_enabled(can_merge, egui::Button::new("Export Merged PDF..."))
+                        .clicked()
+                    {
+                        do_export_pdf = true;
+                    }
+                });
+            });
+
+        self.print_merge.open = open;
+
+        if let Some(field) = insert_field {
+            let page = self.doc.active_page();
+            let cx = page.width_mm * 0.5;
+            let cy = page.height_mm * 0.5;
+            let mut txt = vector_core::VectorObject::new(
+                format!("Merge <<{}>>", field),
+                ShapeKind::Text(vector_core::TextData {
+                    content: format!("<<{}>>", field),
+                    font_family: self.font_engine.default_family(),
+                    font_size_mm: 10.0,
+                    bold: true,
+                    italic: false,
+                    align: vector_core::TextAlign::Center,
+                    line_height: 1.2,
+                    letter_spacing_mm: 0.0,
+                    frame_width_mm: None,
+                    on_path: None,
+                }),
+                cx,
+                cy,
+            );
+            txt.style.fill = Some(FillStyle::Solid(Color::BLACK));
+            txt.style.stroke = None;
+            let id = txt.id;
+            let prev = self.doc.clone();
+            self.doc.active_layer_mut().objects.push(txt);
+            self.history.push_snapshot("Insert Merge Field", prev);
+            self.selected_ids = vec![id];
+            self.status_message = format!("Inserted placeholder <<{}>>", field);
+        }
+
+        if do_generate_pages {
+            let merged = vector_core::apply_print_merge_to_document(&self.doc, &parsed);
+            let count = merged.pages.len();
+            self.open_in_new_tab(
+                merged,
+                None,
+                format!("Print Merge generated {} pages in new tab", count),
+            );
+            self.print_merge.open = false;
+        }
+
+        if do_export_pdf {
+            let merged = vector_core::apply_print_merge_to_document(&self.doc, &parsed);
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name("merged_output.pdf")
+                .add_filter("PDF", &["pdf"])
+                .save_file()
+            {
+                let pdf = vector_core::export_pdf(&merged, &self.font_engine, self.print_merge.use_cmyk);
+                match std::fs::write(&path, pdf) {
+                    Ok(_) => {
+                        self.status_message = format!(
+                            "Exported {} merged pages to {}",
+                            merged.pages.len(),
+                            path.display()
+                        );
+                        self.print_merge.open = false;
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Failed to write merged PDF: {}", e);
+                    }
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for VectorDekorinApp {
@@ -4492,7 +5040,8 @@ impl eframe::App for VectorDekorinApp {
             || self.outline_pen.open
             || self.insert_code.open
             || self.copy_props.open
-            || self.shortcuts_dialog_open;
+            || self.shortcuts_dialog_open
+            || self.print_merge.open;
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -4540,6 +5089,7 @@ impl eframe::App for VectorDekorinApp {
         self.draw_insert_code_dialog(ctx);
         self.draw_copy_props_dialog(ctx);
         self.draw_shortcuts_dialog(ctx);
+        self.draw_print_merge_dialog(ctx);
         match self
             .welcome_screen
             .show(ctx, &self.recent_files, autosave_path().exists())

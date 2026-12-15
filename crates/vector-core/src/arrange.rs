@@ -823,3 +823,286 @@ pub fn build_selected_only_document(
     }
     Some(out)
 }
+
+// ============================================================================
+// Print Merge / Mail Merge (CSV -> Multi-page Document)
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct CsvMergeData {
+    pub headers: Vec<String>,
+    pub rows: Vec<Vec<String>>,
+}
+
+fn parse_csv_line(line: &str, delim: char) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cur.push(ch);
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == delim {
+            fields.push(cur.trim().to_string());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
+/// Parses CSV text (auto-detecting `,` or `;` delimiter) into headers + data rows.
+pub fn parse_csv_merge(csv_text: &str) -> CsvMergeData {
+    let clean = csv_text.trim_start_matches('\u{feff}');
+    let mut lines = clean
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty());
+    let Some(header_line) = lines.next() else {
+        return CsvMergeData::default();
+    };
+    let delim = if header_line.matches(';').count() > header_line.matches(',').count() {
+        ';'
+    } else {
+        ','
+    };
+    let headers: Vec<String> = parse_csv_line(header_line, delim)
+        .into_iter()
+        .filter(|h| !h.is_empty())
+        .collect();
+    if headers.is_empty() {
+        return CsvMergeData::default();
+    }
+    let rows: Vec<Vec<String>> = lines
+        .map(|l| {
+            let mut r = parse_csv_line(l, delim);
+            r.resize(headers.len(), String::new());
+            r
+        })
+        .collect();
+    CsvMergeData { headers, rows }
+}
+
+fn replace_placeholders_in_text(text: &str, headers: &[String], row: &[String]) -> String {
+    let mut out = text.to_string();
+    for (idx, h) in headers.iter().enumerate() {
+        let val = row.get(idx).map(|s| s.as_str()).unwrap_or("");
+        let exact = format!("<<{}>>", h);
+        if out.contains(&exact) {
+            out = out.replace(&exact, val);
+        } else {
+            // Case-insensitive placeholder match
+            let needle_lower = exact.to_lowercase();
+            let mut result = String::new();
+            let mut rest = out.as_str();
+            let mut changed = false;
+            while let Some(pos) = rest.to_lowercase().find(&needle_lower) {
+                result.push_str(&rest[..pos]);
+                result.push_str(val);
+                rest = &rest[pos + exact.len()..];
+                changed = true;
+            }
+            if changed {
+                result.push_str(rest);
+                out = result;
+            }
+        }
+    }
+    out
+}
+
+fn replace_placeholders_in_object(obj: &mut VectorObject, headers: &[String], row: &[String]) {
+    if let ShapeKind::Text(ref mut td) = obj.shape {
+        td.content = replace_placeholders_in_text(&td.content, headers, row);
+    }
+    if let ShapeKind::Group(ref mut children) = obj.shape {
+        for c in children {
+            replace_placeholders_in_object(c, headers, row);
+        }
+    }
+    for inner in &mut obj.powerclip_contents {
+        replace_placeholders_in_object(inner, headers, row);
+    }
+}
+
+/// Generates a multi-page `Document` by cloning the active page once per CSV row
+/// and substituting all `<<Column>>` placeholders in text objects.
+pub fn apply_print_merge_to_document(doc: &Document, data: &CsvMergeData) -> Document {
+    let mut out = doc.clone();
+    out.name = format!("{} (Merged {} rows)", doc.name, data.rows.len());
+    if data.headers.is_empty() || data.rows.is_empty() {
+        return out;
+    }
+    let template_page = doc.active_page().clone();
+    let mut pages = Vec::with_capacity(data.rows.len());
+    for (idx, row) in data.rows.iter().enumerate() {
+        let mut page = template_page.clone();
+        page.name = format!("Merge {}", idx + 1);
+        for layer in &mut page.layers {
+            for obj in &mut layer.objects {
+                replace_placeholders_in_object(obj, &data.headers, row);
+            }
+        }
+        pages.push(page);
+    }
+    out.pages = pages;
+    out.active_page_index = 0;
+    out
+}
+
+// ============================================================================
+// Color Harmony (HSL Shift across entire page)
+// ============================================================================
+
+pub fn rgb_to_hsl(c: crate::color::Color) -> (f32, f32, f32) {
+    let r = c.r as f32 / 255.0;
+    let g = c.g as f32 / 255.0;
+    let b = c.b as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if (max - min).abs() < 1e-6 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let mut h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h *= 60.0;
+    (h, s, l)
+}
+
+pub fn hsl_to_rgb(h_deg: f32, s: f32, l: f32, a: u8) -> crate::color::Color {
+    let h = h_deg.rem_euclid(360.0) / 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let l = l.clamp(0.0, 1.0);
+    if s < 1e-6 {
+        let v = (l * 255.0).round().clamp(0.0, 255.0) as u8;
+        return crate::color::Color::rgba(v, v, v, a);
+    }
+    let hue2rgb = |p: f32, q: f32, mut t: f32| -> f32 {
+        if t < 0.0 {
+            t += 1.0;
+        }
+        if t > 1.0 {
+            t -= 1.0;
+        }
+        if t < 1.0 / 6.0 {
+            return p + (q - p) * 6.0 * t;
+        }
+        if t < 0.5 {
+            return q;
+        }
+        if t < 2.0 / 3.0 {
+            return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+        }
+        p
+    };
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let r = (hue2rgb(p, q, h + 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let g = (hue2rgb(p, q, h) * 255.0).round().clamp(0.0, 255.0) as u8;
+    let b = (hue2rgb(p, q, h - 1.0 / 3.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+    crate::color::Color::rgba(r, g, b, a)
+}
+
+fn shift_color_hsl(c: crate::color::Color, hue_deg: f32, sat_delta: f32, light_delta: f32) -> crate::color::Color {
+    let (h, s, l) = rgb_to_hsl(c);
+    hsl_to_rgb(h + hue_deg, s + sat_delta, l + light_delta, c.a)
+}
+
+fn shift_object_harmony_rec(
+    obj: &mut VectorObject,
+    hue_deg: f32,
+    sat_delta: f32,
+    light_delta: f32,
+) -> usize {
+    let mut count = 0;
+    if let Some(ref mut fill) = obj.style.fill {
+        match fill {
+            crate::shape::FillStyle::Solid(c) => {
+                *c = shift_color_hsl(*c, hue_deg, sat_delta, light_delta);
+                count += 1;
+            }
+            crate::shape::FillStyle::Fountain(ff) => {
+                ff.start_color = shift_color_hsl(ff.start_color, hue_deg, sat_delta, light_delta);
+                ff.end_color = shift_color_hsl(ff.end_color, hue_deg, sat_delta, light_delta);
+                for st in &mut ff.stops {
+                    st.color = shift_color_hsl(st.color, hue_deg, sat_delta, light_delta);
+                }
+                count += 1;
+            }
+            crate::shape::FillStyle::Pattern(pat) => {
+                pat.foreground = shift_color_hsl(pat.foreground, hue_deg, sat_delta, light_delta);
+                pat.background = shift_color_hsl(pat.background, hue_deg, sat_delta, light_delta);
+                count += 1;
+            }
+        }
+    }
+    if let Some(ref mut st) = obj.style.stroke {
+        st.color = shift_color_hsl(st.color, hue_deg, sat_delta, light_delta);
+        count += 1;
+    }
+    if let Some(ref mut ce) = obj.contour {
+        ce.fill_color = shift_color_hsl(ce.fill_color, hue_deg, sat_delta, light_delta);
+        if let Some(ref mut oc) = ce.outline_color {
+            *oc = shift_color_hsl(*oc, hue_deg, sat_delta, light_delta);
+        }
+        count += 1;
+    }
+    if let Some(ref mut bs) = obj.block_shadow {
+        bs.color = shift_color_hsl(bs.color, hue_deg, sat_delta, light_delta);
+        count += 1;
+    }
+    if let ShapeKind::Group(ref mut children) = obj.shape {
+        for c in children {
+            count += shift_object_harmony_rec(c, hue_deg, sat_delta, light_delta);
+        }
+    }
+    for inner in &mut obj.powerclip_contents {
+        count += shift_object_harmony_rec(inner, hue_deg, sat_delta, light_delta);
+    }
+    count
+}
+
+/// Shifts all fill, outline, contour, and block-shadow colors on the active page harmoniously in HSL space.
+pub fn shift_document_color_harmony(
+    doc: &mut Document,
+    hue_deg: f32,
+    sat_delta: f32,
+    light_delta: f32,
+) -> usize {
+    let mut total = 0;
+    for layer in &mut doc.active_page_mut().layers {
+        for obj in &mut layer.objects {
+            total += shift_object_harmony_rec(obj, hue_deg, sat_delta, light_delta);
+        }
+    }
+    total
+}

@@ -138,6 +138,25 @@ fn draw_tool_glyph(
             let arrow = vec![p(0.16, 0.10), p(0.16, 0.46), p(0.42, 0.36)];
             painter.add(Shape::convex_polygon(arrow, fg, Stroke::NONE));
         }
+        ToolKind::Smooth => {
+            // Smooth brush circle gliding over a clean curved wave
+            let wave = vec![p(0.10, 0.78), p(0.35, 0.42), p(0.65, 0.62), p(0.90, 0.28)];
+            painter.add(Shape::line(wave, Stroke::new(1.8_f32, fg)));
+            painter.circle_stroke(p(0.54, 0.50), r.width() * 0.28, Stroke::new(1.5_f32, accent));
+        }
+        ToolKind::Roughen => {
+            // Jagged sawtooth edge + brush circle
+            let jag = vec![
+                p(0.08, 0.76),
+                p(0.24, 0.48),
+                p(0.38, 0.74),
+                p(0.54, 0.38),
+                p(0.68, 0.68),
+                p(0.86, 0.30),
+            ];
+            painter.add(Shape::line(jag, Stroke::new(1.6_f32, accent)));
+            painter.circle_stroke(p(0.50, 0.52), r.width() * 0.26, Stroke::new(1.3_f32, fg));
+        }
         ToolKind::Crop => {
             // Classic overlapping crop brackets
             painter.line_segment([p(0.26, 0.08), p(0.26, 0.74)], stroke);
@@ -213,6 +232,19 @@ fn draw_tool_glyph(
             painter.circle_filled(p(0.08, 0.78), 2.2, accent);
             painter.circle_filled(p(0.92, 0.22), 2.2, accent);
         }
+        ToolKind::TwoPointLine => {
+            painter.line_segment([p(0.14, 0.84), p(0.86, 0.16)], Stroke::new(1.8_f32, fg));
+            painter.rect_filled(Rect::from_center_size(p(0.14, 0.84), Vec2::splat(4.5)), 0.0, accent);
+            painter.rect_filled(Rect::from_center_size(p(0.86, 0.16), Vec2::splat(4.5)), 0.0, accent);
+        }
+        ToolKind::BSpline => {
+            // Smooth S-curve with floating control-point diamond
+            let pts = vec![p(0.12, 0.82), p(0.32, 0.42), p(0.68, 0.58), p(0.88, 0.18)];
+            painter.add(Shape::line(pts, Stroke::new(1.8_f32, fg)));
+            painter.line_segment([p(0.12, 0.82), p(0.32, 0.18)], Stroke::new(0.9_f32, blue));
+            painter.line_segment([p(0.32, 0.18), p(0.88, 0.18)], Stroke::new(0.9_f32, blue));
+            painter.circle_filled(p(0.32, 0.18), 2.3, accent);
+        }
         ToolKind::CalligraphicPen => {
             // Classic tilted calligraphy nib + thick-to-thin ink swoosh
             let nib = vec![p(0.56, 0.10), p(0.88, 0.28), p(0.46, 0.72), p(0.28, 0.62)];
@@ -261,6 +293,35 @@ fn draw_tool_glyph(
                 .collect();
             painter.add(Shape::closed_line(pts, stroke));
         }
+        ToolKind::Spiral => {
+            let c = p(0.50, 0.50);
+            let max_r = r.width() * 0.44;
+            let steps = 42;
+            let revs = 2.6_f32;
+            let pts: Vec<Pos2> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = t * revs * std::f32::consts::TAU;
+                    let rad = t * max_r;
+                    Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad)
+                })
+                .collect();
+            painter.add(Shape::line(pts, stroke));
+            painter.circle_filled(c, 1.8, accent);
+        }
+        ToolKind::CommonShape => {
+            let arrow = vec![
+                p(0.10, 0.34),
+                p(0.54, 0.34),
+                p(0.54, 0.14),
+                p(0.92, 0.50),
+                p(0.54, 0.86),
+                p(0.54, 0.66),
+                p(0.10, 0.66),
+            ];
+            painter.add(Shape::closed_line(arrow, stroke));
+            painter.circle_filled(p(0.88, 0.50), 2.0, accent);
+        }
         ToolKind::Text => {
             // Bold vector 'A'
             painter.line_segment([p(0.16, 0.86), p(0.50, 0.12)], Stroke::new(2.0_f32, fg));
@@ -297,6 +358,14 @@ fn draw_tool_glyph(
             painter.rect_stroke(outer, 2.0, Stroke::new(1.3_f32, accent));
             painter.rect_stroke(mid, 1.5, Stroke::new(1.3_f32, blue));
             painter.rect_filled(inner, 1.0, fg);
+        }
+        ToolKind::DropShadow => {
+            // Offset dark shadow behind a bright front square
+            let sh = Rect::from_min_max(p(0.32, 0.34), p(0.90, 0.90));
+            let fg_box = Rect::from_min_max(p(0.10, 0.10), p(0.68, 0.68));
+            painter.rect_filled(sh, 2.0, Color32::from_rgba_unmultiplied(15, 18, 24, 210));
+            painter.rect_stroke(sh, 2.0, Stroke::new(1.1_f32, accent));
+            painter.rect_filled(fg_box, 1.5, fg);
         }
         ToolKind::InteractiveFill => {
             let box_r = Rect::from_min_max(p(0.12, 0.12), p(0.88, 0.88));
@@ -343,6 +412,13 @@ fn draw_tool_glyph(
             painter.line_segment([p(0.58, 0.26), p(0.74, 0.42)], Stroke::new(2.0_f32, accent));
             painter.circle_filled(p(0.76, 0.24), 4.0, blue);
             painter.circle_filled(p(0.16, 0.86), 2.5, accent);
+        }
+        ToolKind::AttributesEyedropper => {
+            // Pipette + mini attribute swatch stack
+            painter.line_segment([p(0.20, 0.78), p(0.58, 0.40)], Stroke::new(2.8_f32, fg));
+            painter.circle_filled(p(0.68, 0.30), 3.6, accent);
+            painter.rect_filled(Rect::from_min_max(p(0.56, 0.62), p(0.90, 0.74)), 1.0, blue);
+            painter.rect_filled(Rect::from_min_max(p(0.56, 0.78), p(0.90, 0.90)), 1.0, accent);
         }
     }
 }

@@ -525,11 +525,12 @@ impl VectorRenderer for VelloGpuRenderer {
             None,
             &shadow_rect,
         );
+        let bg = page.background.unwrap_or(Color::WHITE);
         let page_rect = vello::kurbo::Rect::new(0.0, 0.0, page.width_mm, page.height_mm);
         self.scene.fill(
             Fill::NonZero,
             vp_aff,
-            VelloColor::from_rgba8(255, 255, 255, 255),
+            VelloColor::from_rgba8(bg.r, bg.g, bg.b, bg.a),
             None,
             &page_rect,
         );
@@ -567,6 +568,38 @@ impl VectorRenderer for VelloGpuRenderer {
             None,
             &page_rect,
         );
+
+        // Live Bleed guide (red dashed outside trim box)
+        if page.show_bleed && page.bleed_mm > 0.0 {
+            let b = page.bleed_mm;
+            let bleed_rect =
+                vello::kurbo::Rect::new(-b, -b, page.width_mm + b, page.height_mm + b);
+            let bleed_stroke = vello::kurbo::Stroke::new(0.35).with_dashes(0.0, [2.0, 1.5]);
+            self.scene.stroke(
+                &bleed_stroke,
+                vp_aff,
+                VelloColor::from_rgba8(239, 83, 80, 215),
+                None,
+                &bleed_rect,
+            );
+        }
+
+        // Live Safe Margin guide (blue dashed inside trim box)
+        if page.show_safe_margin && page.safe_margin_mm > 0.0 {
+            let m = page.safe_margin_mm;
+            if page.width_mm > m * 2.0 && page.height_mm > m * 2.0 {
+                let safe_rect =
+                    vello::kurbo::Rect::new(m, m, page.width_mm - m, page.height_mm - m);
+                let safe_stroke = vello::kurbo::Stroke::new(0.3).with_dashes(0.0, [1.5, 1.5]);
+                self.scene.stroke(
+                    &safe_stroke,
+                    vp_aff,
+                    VelloColor::from_rgba8(66, 165, 245, 200),
+                    None,
+                    &safe_rect,
+                );
+            }
+        }
 
         // All document objects
         let wire_width_mm = (1.0 / viewport.px_per_mm.max(0.2) as f64).clamp(0.12, 0.5);

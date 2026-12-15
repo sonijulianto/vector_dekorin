@@ -1184,3 +1184,397 @@ pub fn build_table_object(
     group.style.stroke = None;
     group
 }
+
+/// CorelDRAW-style Common Shapes (Arrows, Banners, Callouts, Basic & Flowchart shapes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum CommonShapePreset {
+    ArrowRight,
+    ArrowDouble,
+    BannerRibbon,
+    CalloutSpeech,
+    CalloutRounded,
+    Heart,
+    PlusCross,
+    BurstBadge,
+    Diamond,
+    Trapezoid,
+}
+
+impl CommonShapePreset {
+    pub const ALL: [CommonShapePreset; 10] = [
+        CommonShapePreset::ArrowRight,
+        CommonShapePreset::ArrowDouble,
+        CommonShapePreset::BannerRibbon,
+        CommonShapePreset::CalloutSpeech,
+        CommonShapePreset::CalloutRounded,
+        CommonShapePreset::Heart,
+        CommonShapePreset::PlusCross,
+        CommonShapePreset::BurstBadge,
+        CommonShapePreset::Diamond,
+        CommonShapePreset::Trapezoid,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CommonShapePreset::ArrowRight => "Arrow Right",
+            CommonShapePreset::ArrowDouble => "Double Arrow",
+            CommonShapePreset::BannerRibbon => "Banner Ribbon",
+            CommonShapePreset::CalloutSpeech => "Speech Callout",
+            CommonShapePreset::CalloutRounded => "Rounded Callout",
+            CommonShapePreset::Heart => "Heart",
+            CommonShapePreset::PlusCross => "Plus / Cross",
+            CommonShapePreset::BurstBadge => "Promo Burst (16pt)",
+            CommonShapePreset::Diamond => "Diamond (Flowchart)",
+            CommonShapePreset::Trapezoid => "Trapezoid",
+        }
+    }
+}
+
+/// Builds a centered local `BezPath` (width `w_mm`, height `h_mm`) for a Common Shape preset.
+pub fn build_common_shape_path(preset: CommonShapePreset, w_mm: f64, h_mm: f64) -> BezPath {
+    let hw = (w_mm.abs() * 0.5).max(1.0);
+    let hh = (h_mm.abs() * 0.5).max(1.0);
+    let pt = |nx: f64, ny: f64| Point::new(nx * hw, ny * hh);
+    let mut bez = BezPath::new();
+
+    match preset {
+        CommonShapePreset::ArrowRight => {
+            bez.move_to(pt(-1.0, -0.42));
+            bez.line_to(pt(0.18, -0.42));
+            bez.line_to(pt(0.18, -1.0));
+            bez.line_to(pt(1.0, 0.0));
+            bez.line_to(pt(0.18, 1.0));
+            bez.line_to(pt(0.18, 0.42));
+            bez.line_to(pt(-1.0, 0.42));
+            bez.close_path();
+        }
+        CommonShapePreset::ArrowDouble => {
+            bez.move_to(pt(-1.0, 0.0));
+            bez.line_to(pt(-0.38, -1.0));
+            bez.line_to(pt(-0.38, -0.42));
+            bez.line_to(pt(0.38, -0.42));
+            bez.line_to(pt(0.38, -1.0));
+            bez.line_to(pt(1.0, 0.0));
+            bez.line_to(pt(0.38, 1.0));
+            bez.line_to(pt(0.38, 0.42));
+            bez.line_to(pt(-0.38, 0.42));
+            bez.line_to(pt(-0.38, 1.0));
+            bez.close_path();
+        }
+        CommonShapePreset::BannerRibbon => {
+            // Classic forked ribbon banner
+            bez.move_to(pt(-1.0, -0.75));
+            bez.line_to(pt(1.0, -0.75));
+            bez.line_to(pt(0.78, 0.0));
+            bez.line_to(pt(1.0, 0.75));
+            bez.line_to(pt(-1.0, 0.75));
+            bez.line_to(pt(-0.78, 0.0));
+            bez.close_path();
+        }
+        CommonShapePreset::CalloutSpeech => {
+            bez.move_to(pt(-1.0, -1.0));
+            bez.line_to(pt(1.0, -1.0));
+            bez.line_to(pt(1.0, 0.48));
+            bez.line_to(pt(-0.08, 0.48));
+            bez.line_to(pt(-0.55, 1.0));
+            bez.line_to(pt(-0.42, 0.48));
+            bez.line_to(pt(-1.0, 0.48));
+            bez.close_path();
+        }
+        CommonShapePreset::CalloutRounded => {
+            let rx = (hw * 0.22).min(hh * 0.35);
+            let ry = rx;
+            let top = -hh;
+            let bot = hh * 0.48;
+            bez.move_to(Point::new(-hw + rx, top));
+            bez.line_to(Point::new(hw - rx, top));
+            bez.quad_to(Point::new(hw, top), Point::new(hw, top + ry));
+            bez.line_to(Point::new(hw, bot - ry));
+            bez.quad_to(Point::new(hw, bot), Point::new(hw - rx, bot));
+            bez.line_to(Point::new(-hw * 0.08, bot));
+            bez.line_to(Point::new(-hw * 0.55, hh));
+            bez.line_to(Point::new(-hw * 0.42, bot));
+            bez.line_to(Point::new(-hw + rx, bot));
+            bez.quad_to(Point::new(-hw, bot), Point::new(-hw, bot - ry));
+            bez.line_to(Point::new(-hw, top + ry));
+            bez.quad_to(Point::new(-hw, top), Point::new(-hw + rx, top));
+            bez.close_path();
+        }
+        CommonShapePreset::Heart => {
+            bez.move_to(pt(0.0, 1.0));
+            bez.curve_to(pt(-0.15, 0.78), pt(-1.0, 0.32), pt(-1.0, -0.32));
+            bez.curve_to(pt(-1.0, -0.92), pt(-0.32, -1.08), pt(0.0, -0.52));
+            bez.curve_to(pt(0.32, -1.08), pt(1.0, -0.92), pt(1.0, -0.32));
+            bez.curve_to(pt(1.0, 0.32), pt(0.15, 0.78), pt(0.0, 1.0));
+            bez.close_path();
+        }
+        CommonShapePreset::PlusCross => {
+            let a = 0.36;
+            bez.move_to(pt(-a, -1.0));
+            bez.line_to(pt(a, -1.0));
+            bez.line_to(pt(a, -a));
+            bez.line_to(pt(1.0, -a));
+            bez.line_to(pt(1.0, a));
+            bez.line_to(pt(a, a));
+            bez.line_to(pt(a, 1.0));
+            bez.line_to(pt(-a, 1.0));
+            bez.line_to(pt(-a, a));
+            bez.line_to(pt(-1.0, a));
+            bez.line_to(pt(-1.0, -a));
+            bez.line_to(pt(-a, -a));
+            bez.close_path();
+        }
+        CommonShapePreset::BurstBadge => {
+            let pts = 16usize;
+            for i in 0..(pts * 2) {
+                let ang = -std::f64::consts::FRAC_PI_2
+                    + (i as f64) * std::f64::consts::PI / (pts as f64);
+                let r = if i % 2 == 0 { 1.0 } else { 0.76 };
+                let p = Point::new(ang.cos() * hw * r, ang.sin() * hh * r);
+                if i == 0 {
+                    bez.move_to(p);
+                } else {
+                    bez.line_to(p);
+                }
+            }
+            bez.close_path();
+        }
+        CommonShapePreset::Diamond => {
+            bez.move_to(pt(0.0, -1.0));
+            bez.line_to(pt(1.0, 0.0));
+            bez.line_to(pt(0.0, 1.0));
+            bez.line_to(pt(-1.0, 0.0));
+            bez.close_path();
+        }
+        CommonShapePreset::Trapezoid => {
+            bez.move_to(pt(-0.65, -1.0));
+            bez.line_to(pt(0.65, -1.0));
+            bez.line_to(pt(1.0, 1.0));
+            bez.line_to(pt(-1.0, 1.0));
+            bez.close_path();
+        }
+    }
+    bez
+}
+
+/// Builds a `VectorObject` for a CorelDRAW Common Shape preset.
+pub fn build_common_shape_object(
+    preset: CommonShapePreset,
+    w_mm: f64,
+    h_mm: f64,
+    cx_mm: f64,
+    cy_mm: f64,
+) -> VectorObject {
+    let bez = build_common_shape_path(preset, w_mm, h_mm);
+    let vp = VectorPath::from_kurbo(&bez);
+    VectorObject::new(preset.label(), ShapeKind::Path(vp), cx_mm, cy_mm)
+}
+
+/// CorelDRAW Spiral Tool mode: Symmetrical (Archimedean) or Logarithmic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SpiralKind {
+    Symmetrical,
+    Logarithmic,
+}
+
+/// Builds a centered local `BezPath` for a CorelDRAW Spiral (`A`).
+pub fn build_spiral_path(
+    kind: SpiralKind,
+    revolutions: usize,
+    expansion_pct: f64,
+    w_mm: f64,
+    h_mm: f64,
+) -> BezPath {
+    let revs = revolutions.clamp(1, 20);
+    let rx = (w_mm.abs() * 0.5).max(1.0);
+    let ry = (h_mm.abs() * 0.5).max(1.0);
+    let steps_per_rev = 24usize;
+    let total_steps = revs * steps_per_rev;
+    let k = (expansion_pct.clamp(1.0, 100.0) / 100.0) * 3.5;
+
+    let mut bez = BezPath::new();
+    for i in 0..=total_steps {
+        let t = i as f64 / total_steps as f64;
+        let theta = t * (revs as f64) * std::f64::consts::TAU;
+        let r_norm = match kind {
+            SpiralKind::Symmetrical => t,
+            SpiralKind::Logarithmic => {
+                if k < 1e-4 {
+                    t
+                } else {
+                    ((k * t).exp() - 1.0) / (k.exp() - 1.0)
+                }
+            }
+        };
+        let p = Point::new(theta.cos() * rx * r_norm, theta.sin() * ry * r_norm);
+        if i == 0 {
+            bez.move_to(p);
+        } else {
+            bez.line_to(p);
+        }
+    }
+    bez
+}
+
+/// Builds an open-curve `VectorObject` for a CorelDRAW Spiral (`A`).
+pub fn build_spiral_object(
+    kind: SpiralKind,
+    revolutions: usize,
+    expansion_pct: f64,
+    w_mm: f64,
+    h_mm: f64,
+    cx_mm: f64,
+    cy_mm: f64,
+) -> VectorObject {
+    let bez = build_spiral_path(kind, revolutions, expansion_pct, w_mm, h_mm);
+    let vp = VectorPath::from_kurbo(&bez);
+    let mut obj = VectorObject::new(
+        format!("Spiral ({} rev)", revolutions.clamp(1, 20)),
+        ShapeKind::Path(vp),
+        cx_mm,
+        cy_mm,
+    );
+    obj.style.fill = None;
+    obj.style.stroke = Some(StrokeStyle::solid(Color::BLACK, 0.5));
+    obj
+}
+
+/// Interactive CorelDRAW Sculpting Brush (`Smooth` / `Roughen`):
+/// Converts `obj` to a curve if needed, subdivides segments near `brush_pt_mm`,
+/// and applies either Laplacian smoothing (`roughen = false`) or jagged stamp-like roughening (`roughen = true`).
+pub fn sculpt_object_with_brush(
+    obj: &mut VectorObject,
+    fonts: &FontEngine,
+    brush_pt_mm: Point,
+    radius_mm: f64,
+    strength: f64,
+    roughen: bool,
+) -> bool {
+    let radius = radius_mm.max(2.0);
+    let str_clamped = strength.clamp(0.05, 1.0);
+    let aff = obj.affine();
+    let inv = aff.inverse();
+
+    let mut world_bez = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        ShapeKind::Bitmap(_) | ShapeKind::Group(_) => return false,
+        _ => obj.shape.to_local_path(),
+    };
+    world_bez.apply_affine(aff);
+
+    let mut subpaths: Vec<(Vec<Point>, bool)> = Vec::new();
+    let mut cur_pts: Vec<Point> = Vec::new();
+    kurbo::flatten(world_bez.elements().iter().copied(), 0.35, |el| match el {
+        PathEl::MoveTo(p) => {
+            if cur_pts.len() >= 2 {
+                subpaths.push((std::mem::take(&mut cur_pts), false));
+            } else {
+                cur_pts.clear();
+            }
+            cur_pts.push(p);
+        }
+        PathEl::LineTo(p) => {
+            cur_pts.push(p);
+        }
+        PathEl::ClosePath => {
+            if cur_pts.len() >= 2 {
+                subpaths.push((std::mem::take(&mut cur_pts), true));
+            } else {
+                cur_pts.clear();
+            }
+        }
+        _ => {}
+    });
+    if cur_pts.len() >= 2 {
+        subpaths.push((cur_pts, false));
+    }
+    if subpaths.is_empty() {
+        return false;
+    }
+
+    let max_seg = (radius * 0.28).clamp(0.8, 3.5);
+    let mut modified = false;
+    let mut out_subpaths: Vec<SubPath> = Vec::with_capacity(subpaths.len());
+
+    for (raw_pts, closed) in subpaths {
+        if raw_pts.len() < 2 {
+            continue;
+        }
+        // Subdivide long segments that pass near the brush so sculpting has enough resolution
+        let mut pts: Vec<Point> = Vec::with_capacity(raw_pts.len() * 2);
+        let seg_count = if closed { raw_pts.len() } else { raw_pts.len() - 1 };
+        for i in 0..seg_count {
+            let a = raw_pts[i];
+            let b = raw_pts[(i + 1) % raw_pts.len()];
+            pts.push(a);
+            let len = a.distance(b);
+            let mid = a.lerp(b, 0.5);
+            if len > max_seg && mid.distance(brush_pt_mm) < radius * 1.4 {
+                let divs = ((len / max_seg).ceil() as usize).clamp(2, 16);
+                for d in 1..divs {
+                    pts.push(a.lerp(b, d as f64 / divs as f64));
+                }
+            }
+        }
+        if !closed {
+            if let Some(&last) = raw_pts.last() {
+                pts.push(last);
+            }
+        }
+
+        let n = pts.len();
+        if n < 3 {
+            continue;
+        }
+
+        let mut next_pts = pts.clone();
+        for i in 0..n {
+            if !closed && (i == 0 || i == n - 1) {
+                continue;
+            }
+            let p = pts[i];
+            let dist = p.distance(brush_pt_mm);
+            if dist >= radius {
+                continue;
+            }
+            modified = true;
+            let falloff = (1.0 - dist / radius).powi(2);
+            let prev_p = pts[(i + n - 1) % n];
+            let next_p = pts[(i + 1) % n];
+            if !roughen {
+                // Smooth: Laplacian relaxation towards midpoint of neighbors
+                let target = prev_p.lerp(next_p, 0.5);
+                let factor = (falloff * str_clamped * 0.65).clamp(0.0, 0.8);
+                next_pts[i] = p.lerp(target, factor);
+            } else {
+                // Roughen: deterministic high-frequency normal jitter (stamp/jagged edge)
+                let tx = next_p.x - prev_p.x;
+                let ty = next_p.y - prev_p.y;
+                let tlen = tx.hypot(ty).max(1e-6);
+                let nx = -ty / tlen;
+                let ny = tx / tlen;
+                let phase = ((i as f64) * 2.39996 + p.x * 0.73 + p.y * 1.17).sin();
+                let amp = radius * 0.16 * str_clamped * falloff * phase;
+                next_pts[i] = Point::new(p.x + nx * amp, p.y + ny * amp);
+            }
+        }
+
+        let nodes: Vec<Node> = next_pts
+            .into_iter()
+            .map(|wp| {
+                let lp = inv * wp;
+                Node::corner(lp.x, lp.y)
+            })
+            .collect();
+        out_subpaths.push(SubPath { nodes, closed });
+    }
+
+    if modified && !out_subpaths.is_empty() {
+        obj.shape = ShapeKind::Path(VectorPath {
+            subpaths: out_subpaths,
+        });
+        true
+    } else {
+        false
+    }
+}

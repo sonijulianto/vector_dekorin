@@ -155,12 +155,13 @@ impl TinySkiaRenderer {
                 .fill_path(&shadow_path, &paint, FillRule::Winding, ts, None);
         }
 
-        // White printable page
+        // Printable page (custom background or crisp white)
+        let bg = page.background.unwrap_or(Color::WHITE);
         let mut page_pb = PathBuilder::new();
         page_pb.push_rect(tiny_skia::Rect::from_xywh(0.0, 0.0, w, h).unwrap());
         if let Some(page_path) = page_pb.finish() {
             let mut paint = Paint::default();
-            paint.set_color_rgba8(255, 255, 255, 255);
+            paint.set_color_rgba8(bg.r, bg.g, bg.b, bg.a);
             self.pixmap
                 .fill_path(&page_path, &paint, FillRule::Winding, ts, None);
 
@@ -195,6 +196,36 @@ impl TinySkiaRenderer {
             stroke.width = 0.3;
             self.pixmap
                 .stroke_path(&page_path, &border_paint, &stroke, ts, None);
+
+            // Live Bleed guide (red dashed box outside page trim box)
+            if page.show_bleed && page.bleed_mm > 0.0 {
+                let b = page.bleed_mm as f32;
+                if let Some(br) = tiny_skia::Rect::from_xywh(-b, -b, w + b * 2.0, h + b * 2.0) {
+                    let bp = PathBuilder::from_rect(br);
+                    let mut paint = Paint::default();
+                    paint.set_color_rgba8(239, 83, 80, 215);
+                    let mut st = Stroke::default();
+                    st.width = 0.35;
+                    st.dash = tiny_skia::StrokeDash::new(vec![2.0, 1.5], 0.0);
+                    self.pixmap.stroke_path(&bp, &paint, &st, ts, None);
+                }
+            }
+
+            // Live Safe Margin guide (blue dashed box inside page trim box)
+            if page.show_safe_margin && page.safe_margin_mm > 0.0 {
+                let m = page.safe_margin_mm as f32;
+                if w > m * 2.0 && h > m * 2.0 {
+                    if let Some(mr) = tiny_skia::Rect::from_xywh(m, m, w - m * 2.0, h - m * 2.0) {
+                        let mp = PathBuilder::from_rect(mr);
+                        let mut paint = Paint::default();
+                        paint.set_color_rgba8(66, 165, 245, 200);
+                        let mut st = Stroke::default();
+                        st.width = 0.3;
+                        st.dash = tiny_skia::StrokeDash::new(vec![1.5, 1.5], 0.0);
+                        self.pixmap.stroke_path(&mp, &paint, &st, ts, None);
+                    }
+                }
+            }
         }
     }
 
@@ -704,7 +735,8 @@ pub fn render_page_rgba(
     if transparent {
         renderer.pixmap.fill(SkiaColor::from_rgba8(0, 0, 0, 0));
     } else {
-        renderer.pixmap.fill(SkiaColor::from_rgba8(255, 255, 255, 255));
+        let bg = page.background.unwrap_or(Color::WHITE);
+        renderer.pixmap.fill(SkiaColor::from_rgba8(bg.r, bg.g, bg.b, bg.a));
     }
 
     let ts = Transform::from_scale(px_per_mm, px_per_mm);

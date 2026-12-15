@@ -2,12 +2,14 @@ use egui::{Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, TextureHandle, T
 use kurbo::{Affine, Point, Shape};
 use uuid::Uuid;
 use vector_core::{
-    build_calligraphic_stroke_path, build_parallel_dimension_object, build_table_object,
-    crop_active_page, erase_stroke_active_page, knife_cut_active_page, simplify_freehand_to_path,
-    smart_fill_at, virtual_segment_delete_at, Color, ColorStop, ContourDirection, Document,
-    EllipseMode, FillStyle, FontEngine, FountainFill, FountainKind, FountainTransparency,
-    Guideline, GuidelineOrientation, History, Node, NodeKind, ShapeKind, StrokeStyle, SubPath,
-    TextData, Unit, VectorObject, VectorPath,
+    build_calligraphic_stroke_path, build_common_shape_object, build_common_shape_path,
+    build_parallel_dimension_object, build_spiral_object, build_spiral_path, build_table_object,
+    crop_active_page, erase_stroke_active_page, knife_cut_active_page, sculpt_object_with_brush,
+    simplify_freehand_to_path, smart_fill_at, virtual_segment_delete_at, Color, ColorStop,
+    CommonShapePreset, ContourDirection, Document, DropShadow, EllipseMode, FillStyle, FontEngine,
+    FountainFill, FountainKind, FountainTransparency, Guideline, GuidelineOrientation, History,
+    Node, NodeKind, ShapeKind, SpiralKind, StrokeStyle, SubPath, TextData, Unit, VectorObject,
+    VectorPath,
 };
 use vector_render::{HybridRenderer, VectorRenderer, ViewportTransform};
 
@@ -208,6 +210,24 @@ pub enum DragAction {
         initial_objs: Vec<VectorObject>,
         snapshot_pushed: bool,
     },
+    DragRulerOrigin {
+        current_mm: Point,
+    },
+    DropShadowDrag {
+        id: Uuid,
+        center_mm: Point,
+        initial_obj: VectorObject,
+        snapshot_pushed: bool,
+    },
+    SculptBrush {
+        id: Uuid,
+        roughen: bool,
+        snapshot_pushed: bool,
+    },
+    TwoPointLine {
+        start_mm: Point,
+        current_mm: Point,
+    },
 }
 
 pub struct CanvasState {
@@ -225,6 +245,10 @@ pub struct CanvasState {
     pub focus_text_editor: bool,
     pub polygon_sides: u32,
     pub polygon_inner_ratio: f64,
+    pub spiral_kind: SpiralKind,
+    pub spiral_revolutions: usize,
+    pub spiral_expansion_pct: f64,
+    pub common_shape_preset: CommonShapePreset,
     pub sampled_color: Option<Color>,
     pub sampled_history: Vec<Color>,
     pub eyedropper_mode: EyedropperMode,
@@ -244,6 +268,11 @@ pub struct CanvasState {
     pub active_smart_guides: Vec<SmartGuideLine>,
     pub powerclip_frame_outline: Option<kurbo::BezPath>,
     pub pending_enter_powerclip: Option<Uuid>,
+    pub ruler_origin_mm: Point,
+    pub sculpt_radius_mm: f64,
+    pub sculpt_strength: f64,
+    pub bspline_points: Vec<Point>,
+    pub sampled_attr_style: Option<(vector_core::Style, Option<(String, f64, bool, bool)>)>,
     pub last_frame_rgba: Vec<u8>,
     pub last_frame_size: (u32, u32),
 }
@@ -265,6 +294,10 @@ impl Default for CanvasState {
             focus_text_editor: false,
             polygon_sides: 5,
             polygon_inner_ratio: 1.0,
+            spiral_kind: SpiralKind::Symmetrical,
+            spiral_revolutions: 4,
+            spiral_expansion_pct: 50.0,
+            common_shape_preset: CommonShapePreset::ArrowRight,
             sampled_color: None,
             sampled_history: Vec::new(),
             eyedropper_mode: EyedropperMode::Sample,
@@ -284,6 +317,11 @@ impl Default for CanvasState {
             active_smart_guides: Vec::new(),
             powerclip_frame_outline: None,
             pending_enter_powerclip: None,
+            ruler_origin_mm: Point::ZERO,
+            sculpt_radius_mm: 12.0,
+            sculpt_strength: 0.45,
+            bspline_points: Vec::new(),
+            sampled_attr_style: None,
             last_frame_rgba: Vec::new(),
             last_frame_size: (0, 0),
         }
@@ -423,11 +461,24 @@ impl CanvasState {
         self.viewport.width_px = w_px;
         self.viewport.height_px = h_px;
 
+        let corner_resp = ui
+            .interact(
+                corner_rect,
+                ui.id().with("ruler_origin_corner"),
+                Sense::click_and_drag(),
+            )
+            .on_hover_text("Drag to set Ruler Origin (0,0) — Double-click to reset");
         let top_ruler_resp = ui.interact(top_ruler_rect, ui.id().with("top_ruler"), Sense::drag());
         let left_ruler_resp = ui.interact(left_ruler_rect, ui.id().with("left_ruler"), Sense::drag());
         let response = ui.interact(rect, ui.id().with("canvas_area"), Sense::click_and_drag());
 
-        if top_ruler_resp.drag_started() {
+        if corner_resp.double_clicked() {
+            self.ruler_origin_mm = Point::ZERO;
+        } else if corner_resp.drag_started() {
+            self.drag = Some(DragAction::DragRulerOrigin {
+                current_mm: self.ruler_origin_mm,
+            });
+        } else if top_ruler_resp.drag_started() {
             self.drag = Some(DragAction::CreateGuideline {
                 orientation: GuidelineOrientation::Horizontal,
                 pos_mm: 0.0,
@@ -456,6 +507,15 @@ impl CanvasState {
                 self.commit_pen_draft(doc, history, selected_ids, active_tool, false);
             } else if ui.input(|i| i.key_pressed(Key::Escape)) {
                 self.pen_draft = None;
+            }
+        }
+
+        // B-Spline Tool keyboard finish/cancel
+        if *active_tool == ToolKind::BSpline && !self.bspline_points.is_empty() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                self.commit_bspline(doc, history, selected_ids, active_tool);
+            } else if ui.input(|i| i.key_pressed(Key::Escape)) {
+                self.bspline_points.clear();
             }
         }
 
@@ -649,7 +709,12 @@ impl CanvasState {
                     self.viewport.center_mm = (world_pt.x, world_pt.y);
                     self.viewport.px_per_mm = (self.viewport.px_per_mm * factor).clamp(0.15, 60.0);
                 }
-                ToolKind::Rectangle | ToolKind::Ellipse | ToolKind::Polygon | ToolKind::Table => {
+                ToolKind::Rectangle
+                | ToolKind::Ellipse
+                | ToolKind::Polygon
+                | ToolKind::Spiral
+                | ToolKind::CommonShape
+                | ToolKind::Table => {
                     self.drag = Some(DragAction::CreateShape {
                         kind: *active_tool,
                         start_mm: world_pt,
@@ -666,6 +731,19 @@ impl CanvasState {
                     self.drag = Some(DragAction::Freehand {
                         points: vec![world_pt],
                     });
+                }
+                ToolKind::TwoPointLine => {
+                    self.drag = Some(DragAction::TwoPointLine {
+                        start_mm: world_pt,
+                        current_mm: world_pt,
+                    });
+                }
+                ToolKind::BSpline => {
+                    if response.double_clicked() && self.bspline_points.len() >= 2 {
+                        self.commit_bspline(doc, history, selected_ids, active_tool);
+                    } else {
+                        self.bspline_points.push(world_pt);
+                    }
                 }
                 ToolKind::CalligraphicPen => {
                     self.drag = Some(DragAction::Calligraphic {
@@ -694,6 +772,56 @@ impl CanvasState {
                         }
                     }
                 }
+                ToolKind::DropShadow => {
+                    let target_id = doc
+                        .hit_test_top(world_pt, tol_mm)
+                        .or_else(|| selected_ids.first().copied());
+                    if let Some(tid) = target_id {
+                        *selected_ids = vec![tid];
+                        if let Some(obj) = doc.find_object(tid).cloned() {
+                            let center = obj.world_center();
+                            self.drag = Some(DragAction::DropShadowDrag {
+                                id: tid,
+                                center_mm: center,
+                                initial_obj: obj,
+                                snapshot_pushed: false,
+                            });
+                        }
+                    }
+                }
+                ToolKind::Smooth | ToolKind::Roughen => {
+                    let roughen = *active_tool == ToolKind::Roughen;
+                    let target_id = selected_ids
+                        .first()
+                        .copied()
+                        .or_else(|| doc.hit_test_top(world_pt, tol_mm));
+                    if let Some(tid) = target_id {
+                        *selected_ids = vec![tid];
+                        let prev_doc = doc.clone();
+                        let mut pushed = false;
+                        if let Some(obj) = doc.find_object_mut(tid) {
+                            if sculpt_object_with_brush(
+                                obj,
+                                fonts,
+                                world_pt,
+                                self.sculpt_radius_mm,
+                                self.sculpt_strength,
+                                roughen,
+                            ) {
+                                history.push_snapshot(
+                                    if roughen { "Roughen Brush" } else { "Smooth Brush" },
+                                    prev_doc,
+                                );
+                                pushed = true;
+                            }
+                        }
+                        self.drag = Some(DragAction::SculptBrush {
+                            id: tid,
+                            roughen,
+                            snapshot_pushed: pushed,
+                        });
+                    }
+                }
                 ToolKind::InteractiveFill => {
                     self.handle_interactive_fill_press(
                         world_pt,
@@ -707,6 +835,37 @@ impl CanvasState {
                 }
                 ToolKind::Transparency => {
                     self.handle_transparency_press(world_pt, local, tol_mm, doc, selected_ids);
+                }
+                ToolKind::AttributesEyedropper => {
+                    if let Some(hit_id) = doc.hit_test_top(world_pt, tol_mm) {
+                        let sample_now = shift || self.sampled_attr_style.is_none();
+                        if sample_now {
+                            if let Some(src) = doc.find_object(hit_id) {
+                                let txt_fmt = if let ShapeKind::Text(ref td) = src.shape {
+                                    Some((td.font_family.clone(), td.font_size_mm, td.bold, td.italic))
+                                } else {
+                                    None
+                                };
+                                self.sampled_attr_style = Some((src.style.clone(), txt_fmt));
+                                *selected_ids = vec![hit_id];
+                            }
+                        } else if let Some((ref st, ref txt_fmt)) = self.sampled_attr_style.clone() {
+                            let prev = doc.clone();
+                            if let Some(target) = doc.find_object_mut(hit_id) {
+                                target.style = st.clone();
+                                if let (Some((fam, sz, b, it)), ShapeKind::Text(ref mut td)) =
+                                    (txt_fmt, &mut target.shape)
+                                {
+                                    td.font_family = fam.clone();
+                                    td.font_size_mm = *sz;
+                                    td.bold = *b;
+                                    td.italic = *it;
+                                }
+                                history.push_snapshot("Apply Attributes Eyedropper", prev);
+                                *selected_ids = vec![hit_id];
+                            }
+                        }
+                    }
                 }
                 ToolKind::Eyedropper => {
                     let eff_mode = if shift {
@@ -1372,6 +1531,81 @@ impl CanvasState {
                         }
                     }
                 }
+                Some(DragAction::TwoPointLine {
+                    start_mm,
+                    current_mm,
+                }) => {
+                    let mut end = world_pt;
+                    if shift {
+                        let dx = end.x - start_mm.x;
+                        let dy = end.y - start_mm.y;
+                        let len = dx.hypot(dy);
+                        let step = 15.0_f64.to_radians();
+                        let ang = (dy.atan2(dx) / step).round() * step;
+                        end = Point::new(start_mm.x + ang.cos() * len, start_mm.y + ang.sin() * len);
+                    }
+                    *current_mm = end;
+                }
+                Some(DragAction::DragRulerOrigin { current_mm }) => {
+                    *current_mm = world_pt;
+                }
+                Some(DragAction::DropShadowDrag {
+                    id,
+                    center_mm,
+                    initial_obj,
+                    snapshot_pushed,
+                }) => {
+                    let dx = (world_pt.x - center_mm.x).clamp(-100.0, 100.0);
+                    let dy = (world_pt.y - center_mm.y).clamp(-100.0, 100.0);
+                    if dx.hypot(dy) > 0.4 {
+                        if !*snapshot_pushed {
+                            *snapshot_pushed = true;
+                            push_snap = Some(("Interactive Drop Shadow", vec![initial_obj.clone()]));
+                        }
+                        if let Some(obj) = doc.find_object_mut(*id) {
+                            let mut ds = initial_obj.style.shadow.clone().unwrap_or(DropShadow {
+                                color: Color::rgba(0, 0, 0, 140),
+                                offset_x_mm: 3.0,
+                                offset_y_mm: 3.0,
+                                blur_mm: 2.5,
+                            });
+                            ds.offset_x_mm = dx;
+                            ds.offset_y_mm = dy;
+                            obj.style.shadow = Some(ds);
+                        }
+                    }
+                }
+                Some(DragAction::SculptBrush {
+                    id,
+                    roughen,
+                    snapshot_pushed,
+                }) => {
+                    let tid = *id;
+                    let is_rough = *roughen;
+                    let prev_doc = if !*snapshot_pushed {
+                        Some(doc.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(obj) = doc.find_object_mut(tid) {
+                        if sculpt_object_with_brush(
+                            obj,
+                            fonts,
+                            world_pt,
+                            self.sculpt_radius_mm,
+                            self.sculpt_strength,
+                            is_rough,
+                        ) {
+                            if let Some(prev) = prev_doc {
+                                *snapshot_pushed = true;
+                                history.push_snapshot(
+                                    if is_rough { "Roughen Brush" } else { "Smooth Brush" },
+                                    prev,
+                                );
+                            }
+                        }
+                    }
+                }
                 Some(DragAction::ResizeHandle {
                     id,
                     handle,
@@ -1986,6 +2220,22 @@ impl CanvasState {
                             cx,
                             cy,
                         ),
+                        ToolKind::Spiral => build_spiral_object(
+                            self.spiral_kind,
+                            self.spiral_revolutions,
+                            self.spiral_expansion_pct,
+                            w,
+                            h,
+                            cx,
+                            cy,
+                        ),
+                        ToolKind::CommonShape => build_common_shape_object(
+                            self.common_shape_preset,
+                            w,
+                            h,
+                            cx,
+                            cy,
+                        ),
                         _ => return,
                     };
                     let id = obj.id;
@@ -2184,6 +2434,42 @@ impl CanvasState {
                     };
                 }
             }
+            DragAction::TwoPointLine {
+                start_mm,
+                current_mm,
+            } => {
+                if start_mm.distance(current_mm) >= 1.0 {
+                    let cx = (start_mm.x + current_mm.x) * 0.5;
+                    let cy = (start_mm.y + current_mm.y) * 0.5;
+                    let vp = VectorPath {
+                        subpaths: vec![SubPath {
+                            nodes: vec![
+                                Node::corner(start_mm.x - cx, start_mm.y - cy),
+                                Node::corner(current_mm.x - cx, current_mm.y - cy),
+                            ],
+                            closed: false,
+                        }],
+                    };
+                    let count = doc.active_layer_mut().objects.len() + 1;
+                    let mut obj = VectorObject::new(
+                        format!("Line {}", count),
+                        ShapeKind::Path(vp),
+                        cx,
+                        cy,
+                    );
+                    obj.style.fill = None;
+                    obj.style.stroke = Some(StrokeStyle::solid(Color::BLACK, 0.5));
+                    let id = obj.id;
+                    let prev = doc.clone();
+                    doc.active_layer_mut().objects.push(obj);
+                    history.push_snapshot("Draw 2-Point Line", prev);
+                    *selected_ids = vec![id];
+                }
+            }
+            DragAction::DragRulerOrigin { current_mm } => {
+                self.ruler_origin_mm = current_mm;
+            }
+            DragAction::DropShadowDrag { .. } | DragAction::SculptBrush { .. } => {}
             _ => {}
         }
     }
@@ -2506,6 +2792,46 @@ impl CanvasState {
                     ToolKind::Polygon => {
                         painter.rect_stroke(r, 0.0, stroke);
                     }
+                    ToolKind::Spiral | ToolKind::CommonShape => {
+                        let w_mm = (current_mm.x - start_mm.x).abs().max(2.0);
+                        let h_mm = (current_mm.y - start_mm.y).abs().max(2.0);
+                        let cx_mm = (start_mm.x + current_mm.x) * 0.5;
+                        let cy_mm = (start_mm.y + current_mm.y) * 0.5;
+                        let mut preview_bez = if *kind == ToolKind::Spiral {
+                            build_spiral_path(
+                                self.spiral_kind,
+                                self.spiral_revolutions,
+                                self.spiral_expansion_pct,
+                                w_mm,
+                                h_mm,
+                            )
+                        } else {
+                            build_common_shape_path(self.common_shape_preset, w_mm, h_mm)
+                        };
+                        preview_bez.apply_affine(Affine::translate((cx_mm, cy_mm)));
+                        let mut sub_pts: Vec<Pos2> = Vec::new();
+                        let flush = |pts: &mut Vec<Pos2>| {
+                            if pts.len() >= 2 {
+                                painter.add(egui::Shape::line(pts.clone(), stroke));
+                            }
+                            pts.clear();
+                        };
+                        kurbo::flatten(preview_bez.elements().iter().copied(), 0.35, |el| match el {
+                            kurbo::PathEl::MoveTo(p) => {
+                                flush(&mut sub_pts);
+                                sub_pts.push(to_pos(p));
+                            }
+                            kurbo::PathEl::LineTo(p) => sub_pts.push(to_pos(p)),
+                            kurbo::PathEl::ClosePath => {
+                                if let Some(&first) = sub_pts.first() {
+                                    sub_pts.push(first);
+                                }
+                                flush(&mut sub_pts);
+                            }
+                            _ => {}
+                        });
+                        flush(&mut sub_pts);
+                    }
                     _ => {}
                 }
             }
@@ -2546,6 +2872,24 @@ impl CanvasState {
                         );
                     }
                 }
+            }
+            Some(DragAction::TwoPointLine {
+                start_mm,
+                current_mm,
+            }) => {
+                let p0 = to_pos(*start_mm);
+                let p1 = to_pos(*current_mm);
+                let col = Color32::from_rgb(76, 175, 80);
+                painter.line_segment([p0, p1], Stroke::new(1.8_f32, col));
+                painter.circle_filled(p0, 3.0, col);
+                painter.circle_filled(p1, 3.0, col);
+            }
+            Some(DragAction::DragRulerOrigin { current_mm }) => {
+                let p = to_pos(*current_mm);
+                let stroke = Stroke::new(1.2_f32, Color32::from_rgb(0, 195, 255));
+                painter.line_segment([Pos2::new(rect.min.x, p.y), Pos2::new(rect.max.x, p.y)], stroke);
+                painter.line_segment([Pos2::new(p.x, rect.min.y), Pos2::new(p.x, rect.max.y)], stroke);
+                painter.circle_stroke(p, 5.0, stroke);
             }
             Some(DragAction::Freehand { points })
             | Some(DragAction::Calligraphic { points }) => {
@@ -2854,6 +3198,67 @@ impl CanvasState {
             }
         }
 
+        // Live B-Spline control polygon & smoothed curve preview
+        if active_tool == ToolKind::BSpline && !self.bspline_points.is_empty() {
+            let mut ctrl = self.bspline_points.clone();
+            ctrl.push(self.cursor_world_mm);
+            let ctrl_pos: Vec<Pos2> = ctrl.iter().map(|&p| to_pos(p)).collect();
+            painter.add(egui::Shape::line(
+                ctrl_pos.clone(),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 181, 246, 140)),
+            ));
+            for &cp in &ctrl_pos {
+                painter.circle_filled(cp, 3.0, Color32::from_rgb(100, 181, 246));
+            }
+            let smooth = chaikin_smooth(&ctrl, 3);
+            if smooth.len() >= 2 {
+                let s_pos: Vec<Pos2> = smooth.iter().map(|&p| to_pos(p)).collect();
+                painter.add(egui::Shape::line(
+                    s_pos,
+                    Stroke::new(1.8_f32, Color32::from_rgb(76, 175, 80)),
+                ));
+            }
+        }
+
+        // Interactive Drop Shadow handle overlay
+        if active_tool == ToolKind::DropShadow && selected_ids.len() == 1 {
+            if let Some(obj) = doc.find_object(selected_ids[0]) {
+                let c = obj.world_center();
+                let p0 = to_pos(c);
+                let (ox, oy) = obj
+                    .style
+                    .shadow
+                    .as_ref()
+                    .map(|ds| (ds.offset_x_mm, ds.offset_y_mm))
+                    .unwrap_or((0.0, 0.0));
+                let p1 = to_pos(Point::new(c.x + ox, c.y + oy));
+                painter.line_segment(
+                    [p0, p1],
+                    Stroke::new(1.5_f32, Color32::from_rgb(0, 195, 255)),
+                );
+                let h0 = Rect::from_center_size(p0, Vec2::splat(7.0));
+                painter.rect_filled(h0, 0.0, Color32::WHITE);
+                painter.rect_stroke(h0, 0.0, Stroke::new(1.2_f32, Color32::BLACK));
+                let h1 = Rect::from_center_size(p1, Vec2::splat(9.0));
+                painter.rect_filled(h1, 0.0, Color32::from_rgb(30, 34, 42));
+                painter.rect_stroke(h1, 0.0, Stroke::new(1.5_f32, Color32::from_rgb(0, 195, 255)));
+            }
+        }
+
+        // Smooth / Roughen Sculpting Brush cursor ring
+        if matches!(active_tool, ToolKind::Smooth | ToolKind::Roughen) {
+            if let Some(local) = self.hover_local_px {
+                let center = rect.min + local;
+                let r_px = (self.sculpt_radius_mm as f32 * self.viewport.px_per_mm).max(4.0);
+                let col = if active_tool == ToolKind::Roughen {
+                    Color32::from_rgb(255, 152, 0)
+                } else {
+                    Color32::from_rgb(100, 181, 246)
+                };
+                painter.circle_stroke(center, r_px, Stroke::new(1.4_f32, col));
+            }
+        }
+
         // Pick Tool selection overlays (skip while editing text in-place)
         if selected_ids.len() == 1 && self.editing_text_id != Some(selected_ids[0]) {
             if let Some(obj) = doc.find_object(selected_ids[0]) {
@@ -2980,16 +3385,41 @@ impl CanvasState {
         let border = Color32::from_rgb(64, 66, 72);
         let tick_color = Color32::from_rgb(160, 165, 175);
 
-        painter.rect_filled(corner, 0.0, bg);
+        let has_custom_origin =
+            self.ruler_origin_mm.x.abs() > 1e-3 || self.ruler_origin_mm.y.abs() > 1e-3;
+        painter.rect_filled(
+            corner,
+            0.0,
+            if has_custom_origin {
+                Color32::from_rgb(24, 58, 72)
+            } else {
+                bg
+            },
+        );
         painter.rect_filled(top_ruler, 0.0, bg);
         painter.rect_filled(left_ruler, 0.0, bg);
-        painter.rect_stroke(corner, 0.0, Stroke::new(0.5_f32, border));
+        painter.rect_stroke(
+            corner,
+            0.0,
+            Stroke::new(
+                if has_custom_origin { 1.0_f32 } else { 0.5_f32 },
+                if has_custom_origin {
+                    Color32::from_rgb(0, 195, 255)
+                } else {
+                    border
+                },
+            ),
+        );
         painter.text(
             corner.center(),
             egui::Align2::CENTER_CENTER,
-            "mm",
-            egui::FontId::proportional(9.0),
-            tick_color,
+            if has_custom_origin { "0,0" } else { "mm" },
+            egui::FontId::proportional(8.5),
+            if has_custom_origin {
+                Color32::from_rgb(130, 230, 255)
+            } else {
+                tick_color
+            },
         );
 
         let step_mm = if self.viewport.px_per_mm >= 4.0 {
@@ -3000,13 +3430,14 @@ impl CanvasState {
             50.0
         };
 
-        // Top ruler ticks
-        let left_mm = self.viewport.screen_to_world(0.0, 0.0).x;
-        let right_mm = self.viewport.screen_to_world(top_ruler.width(), 0.0).x;
-        let mut x_mm = (left_mm / step_mm).floor() * step_mm;
+        // Top ruler ticks (offset by ruler_origin_mm.x)
+        let ox = self.ruler_origin_mm.x;
+        let left_rel = self.viewport.screen_to_world(0.0, 0.0).x - ox;
+        let right_rel = self.viewport.screen_to_world(top_ruler.width(), 0.0).x - ox;
+        let mut x_rel = (left_rel / step_mm).floor() * step_mm;
         let top_painter = ui.painter_at(top_ruler);
-        while x_mm <= right_mm {
-            let (sx, _) = self.viewport.world_to_screen(Point::new(x_mm, 0.0));
+        while x_rel <= right_rel {
+            let (sx, _) = self.viewport.world_to_screen(Point::new(x_rel + ox, 0.0));
             let px = top_ruler.min.x + sx;
             top_painter.line_segment(
                 [Pos2::new(px, top_ruler.max.y - 6.0), Pos2::new(px, top_ruler.max.y)],
@@ -3015,20 +3446,21 @@ impl CanvasState {
             top_painter.text(
                 Pos2::new(px + 2.0, top_ruler.min.y + 2.0),
                 egui::Align2::LEFT_TOP,
-                format!("{:.0}", x_mm),
+                format!("{:.0}", x_rel),
                 egui::FontId::proportional(9.0),
                 tick_color,
             );
-            x_mm += step_mm;
+            x_rel += step_mm;
         }
 
-        // Left ruler ticks
-        let top_mm = self.viewport.screen_to_world(0.0, 0.0).y;
-        let bot_mm = self.viewport.screen_to_world(0.0, left_ruler.height()).y;
-        let mut y_mm = (top_mm / step_mm).floor() * step_mm;
+        // Left ruler ticks (offset by ruler_origin_mm.y)
+        let oy = self.ruler_origin_mm.y;
+        let top_rel = self.viewport.screen_to_world(0.0, 0.0).y - oy;
+        let bot_rel = self.viewport.screen_to_world(0.0, left_ruler.height()).y - oy;
+        let mut y_rel = (top_rel / step_mm).floor() * step_mm;
         let left_painter = ui.painter_at(left_ruler);
-        while y_mm <= bot_mm {
-            let (_, sy) = self.viewport.world_to_screen(Point::new(0.0, y_mm));
+        while y_rel <= bot_rel {
+            let (_, sy) = self.viewport.world_to_screen(Point::new(0.0, y_rel + oy));
             let py = left_ruler.min.y + sy;
             left_painter.line_segment(
                 [Pos2::new(left_ruler.max.x - 6.0, py), Pos2::new(left_ruler.max.x, py)],
@@ -3037,11 +3469,11 @@ impl CanvasState {
             left_painter.text(
                 Pos2::new(left_ruler.min.x + 2.0, py + 1.0),
                 egui::Align2::LEFT_TOP,
-                format!("{:.0}", y_mm),
+                format!("{:.0}", y_rel),
                 egui::FontId::proportional(8.5),
                 tick_color,
             );
-            y_mm += step_mm;
+            y_rel += step_mm;
         }
     }
 
@@ -3169,6 +3601,57 @@ impl CanvasState {
         }
     }
 
+    pub fn commit_bspline(
+        &mut self,
+        doc: &mut Document,
+        history: &mut History,
+        selected_ids: &mut Vec<Uuid>,
+        active_tool: &mut ToolKind,
+    ) {
+        if self.bspline_points.len() < 2 {
+            self.bspline_points.clear();
+            return;
+        }
+        let smooth = chaikin_smooth(&self.bspline_points, 3);
+        self.bspline_points.clear();
+        if smooth.len() < 2 {
+            return;
+        }
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for p in &smooth {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+        let cx = (min_x + max_x) * 0.5;
+        let cy = (min_y + max_y) * 0.5;
+        let nodes: Vec<Node> = smooth
+            .into_iter()
+            .map(|p| Node::corner(p.x - cx, p.y - cy))
+            .collect();
+        let vp = VectorPath {
+            subpaths: vec![SubPath {
+                nodes,
+                closed: false,
+            }],
+        };
+        let count = doc.active_layer_mut().objects.len() + 1;
+        let mut obj = VectorObject::new(format!("B-Spline {}", count), ShapeKind::Path(vp), cx, cy);
+        obj.style.fill = None;
+        obj.style.stroke = Some(StrokeStyle::solid(Color::BLACK, 0.5));
+        let id = obj.id;
+        let prev = doc.clone();
+        doc.active_layer_mut().objects.push(obj);
+        history.push_snapshot("Draw B-Spline", prev);
+        *selected_ids = vec![id];
+        *active_tool = ToolKind::Pick;
+        self.pick_mode = PickMode::Resize;
+    }
+
     fn hit_test_multi_handles(&self, u: kurbo::Rect, local_px: Vec2) -> Option<HandleKind> {
         let threshold = 9.0_f32;
         let ptr = Pos2::new(local_px.x, local_px.y);
@@ -3200,6 +3683,24 @@ impl CanvasState {
         }
         None
     }
+}
+
+fn chaikin_smooth(pts: &[Point], iterations: usize) -> Vec<Point> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut cur = pts.to_vec();
+    for _ in 0..iterations {
+        let mut next = Vec::with_capacity(cur.len() * 2);
+        next.push(cur[0]);
+        for pair in cur.windows(2) {
+            next.push(pair[0].lerp(pair[1], 0.25));
+            next.push(pair[0].lerp(pair[1], 0.75));
+        }
+        next.push(*cur.last().unwrap());
+        cur = next;
+    }
+    cur
 }
 
 fn selection_union_bounds(

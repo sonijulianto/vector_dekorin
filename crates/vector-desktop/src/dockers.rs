@@ -5,13 +5,87 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vector_core::{
     align_objects, apply_bitmap_effect, apply_envelope_warp, apply_transform_repeat,
-    break_block_shadow_apart, break_contour_apart, distribute_objects, extract_powerclip,
-    trace_bitmap_object, AlignMode, ArrowheadStyle, BitmapAdjustOp, BlockShadow, Color,
-    ContourCorner, ContourDirection, ContourEffect, CornerStyle, DistributeMode, Document,
-    DropShadow, EllipseMode, EnvelopePreset, FillStyle, FontEngine, FountainFill, FountainKind,
-    FountainTransparency, History, Layer, LineCap, LineJoin, Node, PatternFill, PatternKind,
-    ShapeKind, SubPath, TextAlign, TraceMode, TransformRepeatOp, VectorObject, VectorPath,
+    break_block_shadow_apart, break_contour_apart, collect_document_colors, distribute_objects,
+    extract_powerclip, shift_document_color_harmony, trace_bitmap_object, AlignMode,
+    ArrowheadStyle, BitmapAdjustOp, BlockShadow, Color, ContourCorner, ContourDirection,
+    ContourEffect, CornerStyle, DistributeMode, Document, DropShadow, EllipseMode, EnvelopePreset,
+    FillStyle, FontEngine, FountainFill, FountainKind, FountainTransparency, History, Layer,
+    LineCap, LineJoin, Node, PatternFill, PatternKind, ShapeKind, StrokeStyle, Style, SubPath,
+    TextAlign, TraceMode, TransformRepeatOp, VectorObject, VectorPath,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectStylePreset {
+    pub name: String,
+    pub style: Style,
+}
+
+fn styles_file_path() -> PathBuf {
+    symbols_file_path().with_file_name("styles.json")
+}
+
+fn default_object_styles() -> Vec<ObjectStylePreset> {
+    let mut cut_line = Style::default();
+    cut_line.fill = None;
+    cut_line.stroke = Some(StrokeStyle::solid(Color::RED, 0.1));
+
+    let mut promo_red = Style::default();
+    promo_red.fill = Some(FillStyle::Solid(Color::rgb(229, 57, 53)));
+    promo_red.stroke = Some(StrokeStyle::solid(Color::WHITE, 0.6));
+
+    let mut gold_badge = Style::default();
+    gold_badge.fill = Some(FillStyle::Fountain(FountainFill {
+        kind: FountainKind::Linear,
+        start_color: Color::rgb(255, 224, 102),
+        end_color: Color::rgb(212, 148, 22),
+        angle_deg: 45.0,
+        start_pt: None,
+        end_pt: None,
+        stops: Vec::new(),
+    }));
+    gold_badge.stroke = Some(StrokeStyle::solid(Color::rgb(138, 90, 10), 0.5));
+
+    let mut fold_line = Style::default();
+    fold_line.fill = None;
+    let mut fs = StrokeStyle::solid(Color::rgb(0, 150, 214), 0.3);
+    fs.dash_pattern = vec![3.0, 2.0];
+    fold_line.stroke = Some(fs);
+
+    let mut soft_card = Style::default();
+    soft_card.fill = Some(FillStyle::Solid(Color::WHITE));
+    soft_card.stroke = Some(StrokeStyle::solid(Color::rgb(210, 215, 224), 0.3));
+    soft_card.shadow = Some(DropShadow {
+        color: Color::rgba(0, 0, 0, 95),
+        offset_x_mm: 2.5,
+        offset_y_mm: 3.0,
+        blur_mm: 3.5,
+    });
+
+    vec![
+        ObjectStylePreset { name: "Cutting Line (0.1mm Red)".to_string(), style: cut_line },
+        ObjectStylePreset { name: "Promo Red Badge".to_string(), style: promo_red },
+        ObjectStylePreset { name: "Gold Gradient Badge".to_string(), style: gold_badge },
+        ObjectStylePreset { name: "Dashed Fold Line".to_string(), style: fold_line },
+        ObjectStylePreset { name: "Soft Shadow Card".to_string(), style: soft_card },
+    ]
+}
+
+fn load_object_styles() -> Vec<ObjectStylePreset> {
+    if let Ok(raw) = std::fs::read_to_string(styles_file_path()) {
+        if let Ok(list) = serde_json::from_str::<Vec<ObjectStylePreset>>(&raw) {
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    default_object_styles()
+}
+
+fn save_object_styles(list: &[ObjectStylePreset]) {
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(styles_file_path(), json);
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolEntry {
@@ -150,6 +224,12 @@ pub struct TransformDockerState {
     pub bmp_saturation: f32,
     pub bmp_blur_radius: usize,
     pub pending_enter_powerclip: Option<Uuid>,
+    pub harmony_hue_deg: f32,
+    pub harmony_sat_pct: f32,
+    pub harmony_light_pct: f32,
+    pub harmony_base_doc: Option<Document>,
+    pub object_styles: Vec<ObjectStylePreset>,
+    pub new_style_name: String,
 }
 
 impl Default for TransformDockerState {
@@ -182,6 +262,12 @@ impl Default for TransformDockerState {
             bmp_saturation: 0.0,
             bmp_blur_radius: 3,
             pending_enter_powerclip: None,
+            harmony_hue_deg: 0.0,
+            harmony_sat_pct: 0.0,
+            harmony_light_pct: 0.0,
+            harmony_base_doc: None,
+            object_styles: load_object_styles(),
+            new_style_name: String::new(),
         }
     }
 }
@@ -193,6 +279,8 @@ pub enum DockerTab {
     AlignDistribute,
     Transformations,
     Symbols,
+    ColorHarmony,
+    Styles,
 }
 
 pub struct DockerContext<'a> {
@@ -218,6 +306,8 @@ impl<'a> TabViewer for DockerContext<'a> {
             DockerTab::AlignDistribute => "Align & Distribute".into(),
             DockerTab::Transformations => "Transformations".into(),
             DockerTab::Symbols => "Symbols".into(),
+            DockerTab::ColorHarmony => "Color Harmony".into(),
+            DockerTab::Styles => "Object Styles".into(),
         }
     }
 
@@ -228,6 +318,8 @@ impl<'a> TabViewer for DockerContext<'a> {
             DockerTab::AlignDistribute => self.draw_align_distribute(ui),
             DockerTab::Transformations => self.draw_transformations(ui),
             DockerTab::Symbols => self.draw_symbols(ui),
+            DockerTab::ColorHarmony => self.draw_color_harmony(ui),
+            DockerTab::Styles => self.draw_object_styles(ui),
         }
     }
 }
@@ -2373,6 +2465,252 @@ impl<'a> DockerContext<'a> {
             if idx < self.transform_state.symbols.len() {
                 self.transform_state.symbols.remove(idx);
                 save_symbols(&self.transform_state.symbols);
+            }
+        }
+    }
+
+    fn draw_color_harmony(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Color Harmony (Document Theme)").strong());
+        ui.label(
+            egui::RichText::new("Shift Hue, Saturation & Lightness across all colors on the active page.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        let colors = collect_document_colors(self.doc);
+        ui.label(
+            egui::RichText::new(format!("Active Page Palette ({} colors):", colors.len()))
+                .small()
+                .weak(),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if colors.is_empty() {
+                ui.label(egui::RichText::new("(No colored objects yet)").small().weak());
+            } else {
+                for c in colors.iter().take(28) {
+                    let (r, resp) = ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(r, 3.0, egui::Color32::from_rgb(c.r, c.g, c.b));
+                    ui.painter().rect_stroke(
+                        r,
+                        3.0,
+                        egui::Stroke::new(0.8_f32, egui::Color32::from_rgb(90, 95, 105)),
+                    );
+                    resp.on_hover_text(c.to_hex());
+                }
+            }
+        });
+
+        ui.add_space(6.0);
+        ui.separator();
+
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Hue:");
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.transform_state.harmony_hue_deg, -180.0..=180.0)
+                        .suffix(" deg"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Sat:");
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.transform_state.harmony_sat_pct, -100.0..=100.0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Light:");
+            if ui
+                .add(
+                    egui::Slider::new(&mut self.transform_state.harmony_light_pct, -50.0..=50.0)
+                        .suffix("%"),
+                )
+                .changed()
+            {
+                changed = true;
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new("Quick Harmony Presets:").small().weak());
+        ui.horizontal_wrapped(|ui| {
+            for (label, h, s, l) in [
+                ("Complementary", 180.0_f32, 0.0_f32, 0.0_f32),
+                ("Warm +35", 35.0, 10.0, 0.0),
+                ("Cool -45", -45.0, 5.0, 0.0),
+                ("Triadic +120", 120.0, 0.0, 0.0),
+                ("Pastel", 0.0, -30.0, 14.0),
+                ("Vibrant", 0.0, 35.0, -3.0),
+            ] {
+                if ui.small_button(label).clicked() {
+                    self.transform_state.harmony_hue_deg = h;
+                    self.transform_state.harmony_sat_pct = s;
+                    self.transform_state.harmony_light_pct = l;
+                    changed = true;
+                }
+            }
+        });
+
+        if changed {
+            if self.transform_state.harmony_base_doc.is_none() {
+                self.transform_state.harmony_base_doc = Some(self.doc.clone());
+            }
+            if let Some(ref base) = self.transform_state.harmony_base_doc {
+                let mut preview = base.clone();
+                shift_document_color_harmony(
+                    &mut preview,
+                    self.transform_state.harmony_hue_deg,
+                    self.transform_state.harmony_sat_pct / 100.0,
+                    self.transform_state.harmony_light_pct / 100.0,
+                );
+                *self.doc = preview;
+            }
+        }
+
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let has_preview = self.transform_state.harmony_base_doc.is_some();
+            if ui
+                .add_enabled(has_preview, egui::Button::new("Apply Harmony"))
+                .clicked()
+            {
+                if let Some(base) = self.transform_state.harmony_base_doc.take() {
+                    self.history.push_snapshot("Color Harmony Shift", base);
+                }
+                self.transform_state.harmony_hue_deg = 0.0;
+                self.transform_state.harmony_sat_pct = 0.0;
+                self.transform_state.harmony_light_pct = 0.0;
+            }
+            if ui
+                .add_enabled(has_preview, egui::Button::new("Reset"))
+                .clicked()
+            {
+                if let Some(base) = self.transform_state.harmony_base_doc.take() {
+                    *self.doc = base;
+                }
+                self.transform_state.harmony_hue_deg = 0.0;
+                self.transform_state.harmony_sat_pct = 0.0;
+                self.transform_state.harmony_light_pct = 0.0;
+            }
+        });
+    }
+
+    fn draw_object_styles(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Object Styles (Reusable Presets)").strong());
+        ui.label(
+            egui::RichText::new("Save Fill + Outline + Shadow presets and apply them in 1 click.")
+                .small()
+                .weak(),
+        );
+        ui.add_space(6.0);
+
+        let can_save = self.selected_ids.len() == 1;
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.transform_state.new_style_name)
+                    .hint_text("Style name...")
+                    .desired_width(130.0),
+            );
+            if ui
+                .add_enabled(can_save, egui::Button::new("Save Style"))
+                .clicked()
+            {
+                if let Some(obj) = self.doc.find_object(self.selected_ids[0]).cloned() {
+                    let name = if self.transform_state.new_style_name.trim().is_empty() {
+                        format!("Style {}", self.transform_state.object_styles.len() + 1)
+                    } else {
+                        self.transform_state.new_style_name.trim().to_string()
+                    };
+                    self.transform_state.object_styles.push(ObjectStylePreset {
+                        name,
+                        style: obj.style,
+                    });
+                    save_object_styles(&self.transform_state.object_styles);
+                    self.transform_state.new_style_name.clear();
+                }
+            }
+        });
+
+        ui.separator();
+        let has_sel = !self.selected_ids.is_empty();
+        let mut apply_idx: Option<usize> = None;
+        let mut delete_idx: Option<usize> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("object_styles_scroll")
+            .show(ui, |ui| {
+                for (i, preset) in self.transform_state.object_styles.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        // Mini color swatch representing the style
+                        let (r, _) =
+                            ui.allocate_exact_size(egui::Vec2::splat(18.0), egui::Sense::hover());
+                        let fill_c = match &preset.style.fill {
+                            Some(FillStyle::Solid(c)) => egui::Color32::from_rgb(c.r, c.g, c.b),
+                            Some(FillStyle::Fountain(ff)) => egui::Color32::from_rgb(
+                                ff.start_color.r,
+                                ff.start_color.g,
+                                ff.start_color.b,
+                            ),
+                            Some(FillStyle::Pattern(p)) => egui::Color32::from_rgb(
+                                p.foreground.r,
+                                p.foreground.g,
+                                p.foreground.b,
+                            ),
+                            None => egui::Color32::from_rgb(40, 42, 48),
+                        };
+                        let stroke_c = preset
+                            .style
+                            .stroke
+                            .as_ref()
+                            .map(|s| egui::Color32::from_rgb(s.color.r, s.color.g, s.color.b))
+                            .unwrap_or(egui::Color32::from_rgb(90, 95, 105));
+                        ui.painter().rect_filled(r, 3.0, fill_c);
+                        ui.painter().rect_stroke(r, 3.0, egui::Stroke::new(1.5_f32, stroke_c));
+
+                        ui.label(&preset.name);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("x").on_hover_text("Delete Style").clicked() {
+                                delete_idx = Some(i);
+                            }
+                            if ui
+                                .add_enabled(has_sel, egui::Button::new("Apply").small())
+                                .clicked()
+                            {
+                                apply_idx = Some(i);
+                            }
+                        });
+                    });
+                }
+            });
+
+        if let Some(idx) = apply_idx {
+            if let Some(preset) = self.transform_state.object_styles.get(idx).cloned() {
+                let prev = self.doc.clone();
+                for &id in self.selected_ids.iter() {
+                    if let Some(t) = self.doc.find_object_mut(id) {
+                        t.style = preset.style.clone();
+                    }
+                }
+                self.history
+                    .push_snapshot(format!("Apply Style '{}'", preset.name), prev);
+            }
+        }
+        if let Some(idx) = delete_idx {
+            if idx < self.transform_state.object_styles.len() {
+                self.transform_state.object_styles.remove(idx);
+                save_object_styles(&self.transform_state.object_styles);
             }
         }
     }
