@@ -1119,3 +1119,202 @@ pub fn export_dxf(doc: &Document, fonts: &FontEngine) -> String {
     out.push_str("0\nENDSEC\n0\nEOF\n");
     out
 }
+
+/// Imports an ASCII AutoCAD `.dxf` string (`LINE`, `LWPOLYLINE`, `POLYLINE`/`VERTEX`, `CIRCLE`, `ARC`)
+/// into `VectorObject` curves (in mm), flipping CAD Y-up coordinates into page Y-down coordinates.
+pub fn import_dxf(dxf_text: &str, page_height_mm: f64) -> Result<Vec<VectorObject>, String> {
+    let lines: Vec<&str> = dxf_text.lines().map(|l| l.trim()).collect();
+    let mut pairs: Vec<(i32, &str)> = Vec::with_capacity(lines.len() / 2);
+    let mut idx = 0;
+    while idx + 1 < lines.len() {
+        if let Ok(code) = lines[idx].parse::<i32>() {
+            pairs.push((code, lines[idx + 1]));
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+
+    let mut paths: Vec<(String, BezPath)> = Vec::new();
+    let mut i = 0usize;
+    let mut in_entities = false;
+
+    while i < pairs.len() {
+        let (code, val) = pairs[i];
+        if code == 2 && val.eq_ignore_ascii_case("ENTITIES") {
+            in_entities = true;
+            i += 1;
+            continue;
+        }
+        if code == 0 && val.eq_ignore_ascii_case("ENDSEC") {
+            in_entities = false;
+            i += 1;
+            continue;
+        }
+        if !in_entities || code != 0 {
+            i += 1;
+            continue;
+        }
+
+        let etype = val.to_ascii_uppercase();
+        i += 1;
+        let mut fields: Vec<(i32, &str)> = Vec::new();
+        while i < pairs.len() && pairs[i].0 != 0 {
+            fields.push(pairs[i]);
+            i += 1;
+        }
+
+        let get_f64 = |c: i32| -> Option<f64> {
+            fields
+                .iter()
+                .find(|(fc, _)| *fc == c)
+                .and_then(|(_, v)| v.parse::<f64>().ok())
+        };
+        let get_i32 = |c: i32| -> i32 {
+            fields
+                .iter()
+                .find(|(fc, _)| *fc == c)
+                .and_then(|(_, v)| v.parse::<i32>().ok())
+                .unwrap_or(0)
+        };
+
+        match etype.as_str() {
+            "LINE" => {
+                if let (Some(x0), Some(y0), Some(x1), Some(y1)) =
+                    (get_f64(10), get_f64(20), get_f64(11), get_f64(21))
+                {
+                    let mut bez = BezPath::new();
+                    bez.move_to(Point::new(x0, page_height_mm - y0));
+                    bez.line_to(Point::new(x1, page_height_mm - y1));
+                    paths.push(("DXF Line".to_string(), bez));
+                }
+            }
+            "LWPOLYLINE" => {
+                let closed = (get_i32(70) & 1) != 0;
+                let mut pts: Vec<Point> = Vec::new();
+                let mut cur_x: Option<f64> = None;
+                for (fc, fv) in &fields {
+                    if *fc == 10 {
+                        cur_x = fv.parse::<f64>().ok();
+                    } else if *fc == 20 {
+                        if let (Some(x), Ok(y)) = (cur_x.take(), fv.parse::<f64>()) {
+                            pts.push(Point::new(x, page_height_mm - y));
+                        }
+                    }
+                }
+                if pts.len() >= 2 {
+                    let mut bez = BezPath::new();
+                    bez.move_to(pts[0]);
+                    for &p in &pts[1..] {
+                        bez.line_to(p);
+                    }
+                    if closed {
+                        bez.close_path();
+                    }
+                    paths.push(("DXF Polyline".to_string(), bez));
+                }
+            }
+            "POLYLINE" => {
+                let closed = (get_i32(70) & 1) != 0;
+                let mut pts: Vec<Point> = Vec::new();
+                while i < pairs.len() {
+                    if pairs[i].0 == 0 && pairs[i].1.eq_ignore_ascii_case("SEQEND") {
+                        i += 1;
+                        break;
+                    }
+                    if pairs[i].0 == 0 && pairs[i].1.eq_ignore_ascii_case("VERTEX") {
+                        i += 1;
+                        let mut vx = None;
+                        let mut vy = None;
+                        while i < pairs.len() && pairs[i].0 != 0 {
+                            if pairs[i].0 == 10 {
+                                vx = pairs[i].1.parse::<f64>().ok();
+                            } else if pairs[i].0 == 20 {
+                                vy = pairs[i].1.parse::<f64>().ok();
+                            }
+                            i += 1;
+                        }
+                        if let (Some(x), Some(y)) = (vx, vy) {
+                            pts.push(Point::new(x, page_height_mm - y));
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+                if pts.len() >= 2 {
+                    let mut bez = BezPath::new();
+                    bez.move_to(pts[0]);
+                    for &p in &pts[1..] {
+                        bez.line_to(p);
+                    }
+                    if closed {
+                        bez.close_path();
+                    }
+                    paths.push(("DXF Polyline".to_string(), bez));
+                }
+            }
+            "CIRCLE" => {
+                if let (Some(cx), Some(cy), Some(r)) = (get_f64(10), get_f64(20), get_f64(40)) {
+                    if r > 0.01 {
+                        let steps = 48usize;
+                        let mut bez = BezPath::new();
+                        for s in 0..steps {
+                            let a = (s as f64 / steps as f64) * std::f64::consts::TAU;
+                            let p = Point::new(cx + a.cos() * r, page_height_mm - (cy + a.sin() * r));
+                            if s == 0 {
+                                bez.move_to(p);
+                            } else {
+                                bez.line_to(p);
+                            }
+                        }
+                        bez.close_path();
+                        paths.push(("DXF Circle".to_string(), bez));
+                    }
+                }
+            }
+            "ARC" => {
+                if let (Some(cx), Some(cy), Some(r), Some(a0), Some(a1)) =
+                    (get_f64(10), get_f64(20), get_f64(40), get_f64(50), get_f64(51))
+                {
+                    if r > 0.01 {
+                        let mut sweep = a1 - a0;
+                        if sweep <= 0.0 {
+                            sweep += 360.0;
+                        }
+                        let steps = ((sweep / 6.0).ceil() as usize).clamp(4, 72);
+                        let mut bez = BezPath::new();
+                        for s in 0..=steps {
+                            let a = (a0 + sweep * (s as f64 / steps as f64)).to_radians();
+                            let p = Point::new(cx + a.cos() * r, page_height_mm - (cy + a.sin() * r));
+                            if s == 0 {
+                                bez.move_to(p);
+                            } else {
+                                bez.line_to(p);
+                            }
+                        }
+                        paths.push(("DXF Arc".to_string(), bez));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if paths.is_empty() {
+        return Err("No supported DXF vector entities found (LINE, LWPOLYLINE, POLYLINE, CIRCLE, ARC).".to_string());
+    }
+
+    let mut objects = Vec::with_capacity(paths.len());
+    for (name, mut bez) in paths {
+        let b = bez.bounding_box();
+        let cx = (b.x0 + b.x1) * 0.5;
+        let cy = (b.y0 + b.y1) * 0.5;
+        bez.apply_affine(Affine::translate((-cx, -cy)));
+        let vp = VectorPath::from_kurbo(&bez);
+        let mut obj = VectorObject::new(name, ShapeKind::Path(vp), cx, cy);
+        obj.style.fill = None;
+        obj.style.stroke = Some(StrokeStyle::solid(Color::BLACK, 0.25));
+        objects.push(obj);
+    }
+    Ok(objects)
+}

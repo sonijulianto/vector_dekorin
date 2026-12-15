@@ -12,11 +12,12 @@ pub mod shaping;
 pub mod text;
 
 pub use arrange::{
-    align_objects, apply_print_merge_to_document, apply_transform_repeat,
-    build_selected_only_document, collect_document_colors, distribute_objects, extract_powerclip,
-    group_objects, hsl_to_rgb, mirror_objects, parse_csv_merge, powerclip_inside, reorder_object,
-    replace_document_color, rgb_to_hsl, shift_document_color_harmony, ungroup_object, AlignMode,
-    CsvMergeData, DistributeMode, OrderOp, TransformRepeatOp,
+    align_objects, analyze_document_preflight, apply_print_merge_to_document,
+    apply_transform_repeat, build_selected_only_document, collect_document_colors,
+    distribute_objects, extract_powerclip, group_objects, hsl_to_rgb, mirror_objects,
+    parse_csv_merge, powerclip_inside, reorder_object, replace_document_color,
+    replace_document_text, rgb_to_hsl, shift_document_color_harmony, ungroup_object, AlignMode,
+    CsvMergeData, DistributeMode, DocumentPreflightReport, OrderOp, TransformRepeatOp,
 };
 pub use barcode::{generate_barcode_object, generate_qr_code_object};
 pub use color::{cmyk_palette, default_palette, Color};
@@ -32,7 +33,8 @@ pub use effects::{
 };
 pub use io::{
     apply_bitmap_effect, export_dxf, export_pdf, export_pdf_with_options, export_svg,
-    import_bitmap, import_cdr, import_svg, trace_bitmap_object, BitmapAdjustOp, TraceMode,
+    import_bitmap, import_cdr, import_dxf, import_svg, trace_bitmap_object, BitmapAdjustOp,
+    TraceMode,
 };
 pub use path::{Node, NodeKind, SubPath, VectorPath};
 pub use print::{
@@ -796,5 +798,42 @@ mod tests {
         let dxf = export_dxf(&loaded, &FontEngine::default());
         assert!(dxf.contains("LWPOLYLINE"));
         assert!(dxf.contains("EOF"));
+    }
+
+    #[test]
+    fn dxf_import_find_replace_text_and_preflight_work() {
+        let mut doc = Document::default();
+        let rect = VectorObject::new("Box", ShapeKind::rect(40.0, 20.0), 80.0, 60.0);
+        doc.active_layer_mut().objects.push(rect);
+        let dxf = export_dxf(&doc, &FontEngine::default());
+        let imported = import_dxf(&dxf, 297.0).expect("import dxf");
+        assert_eq!(imported.len(), 1);
+        assert!((imported[0].world_bounds().width() - 40.0).abs() < 1.0);
+
+        let txt = VectorObject::new(
+            "Year",
+            ShapeKind::Text(TextData {
+                content: "Event 2025 Dekorin 2025".to_string(),
+                font_family: "Arial".to_string(),
+                font_size_mm: 10.0,
+                bold: false,
+                italic: false,
+                align: TextAlign::Left,
+                line_height: 1.2,
+                letter_spacing_mm: 0.0,
+                frame_width_mm: None,
+                on_path: None,
+            }),
+            100.0,
+            100.0,
+        );
+        doc.active_layer_mut().objects.push(txt);
+        let replaced = replace_document_text(&mut doc, "2025", "2026", false, true);
+        assert_eq!(replaced, 2);
+
+        let report = analyze_document_preflight(&doc);
+        assert_eq!(report.text_count, 1);
+        assert_eq!(report.curve_count, 1);
+        assert!(!report.warnings.is_empty());
     }
 }

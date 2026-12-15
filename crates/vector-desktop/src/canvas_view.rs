@@ -228,6 +228,11 @@ pub enum DragAction {
         start_mm: Point,
         current_mm: Point,
     },
+    ConnectorLine {
+        start_mm: Point,
+        current_mm: Point,
+        straight: bool,
+    },
 }
 
 pub struct CanvasState {
@@ -725,6 +730,18 @@ impl CanvasState {
                     self.drag = Some(DragAction::DimensionLine {
                         start_mm: world_pt,
                         current_mm: world_pt,
+                    });
+                }
+                ToolKind::Connector => {
+                    let start = doc
+                        .hit_test_top(world_pt, tol_mm)
+                        .and_then(|id| doc.find_object(id))
+                        .map(|o| o.world_center())
+                        .unwrap_or(world_pt);
+                    self.drag = Some(DragAction::ConnectorLine {
+                        start_mm: start,
+                        current_mm: world_pt,
+                        straight: shift,
                     });
                 }
                 ToolKind::Freehand => {
@@ -1545,6 +1562,14 @@ impl CanvasState {
                         end = Point::new(start_mm.x + ang.cos() * len, start_mm.y + ang.sin() * len);
                     }
                     *current_mm = end;
+                }
+                Some(DragAction::ConnectorLine {
+                    current_mm,
+                    straight,
+                    ..
+                }) => {
+                    *current_mm = world_pt;
+                    *straight = shift;
                 }
                 Some(DragAction::DragRulerOrigin { current_mm }) => {
                     *current_mm = world_pt;
@@ -2466,6 +2491,68 @@ impl CanvasState {
                     *selected_ids = vec![id];
                 }
             }
+            DragAction::ConnectorLine {
+                start_mm,
+                current_mm,
+                straight,
+            } => {
+                let end = doc
+                    .hit_test_top(current_mm, 3.0)
+                    .and_then(|id| doc.find_object(id))
+                    .map(|o| o.world_center())
+                    .unwrap_or(current_mm);
+                if start_mm.distance(end) >= 1.5 {
+                    let pts: Vec<Point> = if straight {
+                        vec![start_mm, end]
+                    } else {
+                        let mid_x = (start_mm.x + end.x) * 0.5;
+                        vec![
+                            start_mm,
+                            Point::new(mid_x, start_mm.y),
+                            Point::new(mid_x, end.y),
+                            end,
+                        ]
+                    };
+                    let mut min_x = f64::INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for p in &pts {
+                        min_x = min_x.min(p.x);
+                        min_y = min_y.min(p.y);
+                        max_x = max_x.max(p.x);
+                        max_y = max_y.max(p.y);
+                    }
+                    let cx = (min_x + max_x) * 0.5;
+                    let cy = (min_y + max_y) * 0.5;
+                    let nodes: Vec<Node> = pts
+                        .into_iter()
+                        .map(|p| Node::corner(p.x - cx, p.y - cy))
+                        .collect();
+                    let vp = VectorPath {
+                        subpaths: vec![SubPath {
+                            nodes,
+                            closed: false,
+                        }],
+                    };
+                    let count = doc.active_layer_mut().objects.len() + 1;
+                    let mut obj = VectorObject::new(
+                        format!("Connector {}", count),
+                        ShapeKind::Path(vp),
+                        cx,
+                        cy,
+                    );
+                    obj.style.fill = None;
+                    let mut st = StrokeStyle::solid(Color::rgb(40, 44, 52), 0.55);
+                    st.end_arrow = vector_core::ArrowheadStyle::Triangle;
+                    obj.style.stroke = Some(st);
+                    let id = obj.id;
+                    let prev = doc.clone();
+                    doc.active_layer_mut().objects.push(obj);
+                    history.push_snapshot("Draw Connector", prev);
+                    *selected_ids = vec![id];
+                }
+            }
             DragAction::DragRulerOrigin { current_mm } => {
                 self.ruler_origin_mm = current_mm;
             }
@@ -2883,6 +2970,28 @@ impl CanvasState {
                 painter.line_segment([p0, p1], Stroke::new(1.8_f32, col));
                 painter.circle_filled(p0, 3.0, col);
                 painter.circle_filled(p1, 3.0, col);
+            }
+            Some(DragAction::ConnectorLine {
+                start_mm,
+                current_mm,
+                straight,
+            }) => {
+                let col = Color32::from_rgb(0, 195, 255);
+                let stroke = Stroke::new(1.8_f32, col);
+                if *straight {
+                    painter.line_segment([to_pos(*start_mm), to_pos(*current_mm)], stroke);
+                } else {
+                    let mid_x = (start_mm.x + current_mm.x) * 0.5;
+                    let pts = vec![
+                        to_pos(*start_mm),
+                        to_pos(Point::new(mid_x, start_mm.y)),
+                        to_pos(Point::new(mid_x, current_mm.y)),
+                        to_pos(*current_mm),
+                    ];
+                    painter.add(egui::Shape::line(pts, stroke));
+                }
+                painter.circle_filled(to_pos(*start_mm), 3.0, col);
+                painter.circle_filled(to_pos(*current_mm), 3.5, Color32::from_rgb(76, 175, 80));
             }
             Some(DragAction::DragRulerOrigin { current_mm }) => {
                 let p = to_pos(*current_mm);

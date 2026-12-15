@@ -23,7 +23,7 @@ use crate::canvas_view::{CanvasState, EyedropperMode, SampleSize};
 use crate::dockers::{DockerContext, DockerTab, TransformDockerState};
 use crate::icons::{flyout_tool_row, toolbox_icon_button};
 use crate::print_dialog::PrintDialogState;
-use crate::theme::apply_corel_modern_dark;
+use crate::theme::{apply_workspace_theme, WorkspaceTheme};
 use crate::tools::ToolKind;
 use crate::welcome_screen::{WelcomeAction, WelcomeScreenState};
 
@@ -88,7 +88,7 @@ const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
     &[ToolKind::Rectangle],
     &[ToolKind::Ellipse],
     &[ToolKind::Polygon, ToolKind::Spiral, ToolKind::CommonShape],
-    &[ToolKind::Text, ToolKind::Table, ToolKind::Dimension],
+    &[ToolKind::Text, ToolKind::Table, ToolKind::Dimension, ToolKind::Connector],
     &[ToolKind::Contour, ToolKind::DropShadow],
     &[
         ToolKind::InteractiveFill,
@@ -97,6 +97,26 @@ const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
     ],
     &[ToolKind::Eyedropper, ToolKind::AttributesEyedropper],
 ];
+
+struct FindReplaceTextDialog {
+    open: bool,
+    find: String,
+    replace: String,
+    case_sensitive: bool,
+    all_pages: bool,
+}
+
+impl Default for FindReplaceTextDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            find: String::new(),
+            replace: String::new(),
+            case_sensitive: false,
+            all_pages: true,
+        }
+    }
+}
 
 struct PrintMergeDialog {
     open: bool,
@@ -286,6 +306,9 @@ pub struct VectorDekorinApp {
     shortcuts_dialog_open: bool,
     shortcuts_filter: String,
     print_merge: PrintMergeDialog,
+    find_replace_text: FindReplaceTextDialog,
+    preflight_dialog_open: bool,
+    workspace_theme: WorkspaceTheme,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -402,6 +425,11 @@ impl Default for VectorDekorinApp {
             shortcuts_dialog_open: false,
             shortcuts_filter: String::new(),
             print_merge: PrintMergeDialog::default(),
+            find_replace_text: FindReplaceTextDialog::default(),
+            preflight_dialog_open: false,
+            workspace_theme: std::fs::read_to_string(app_data_dir().join("theme.txt"))
+                .map(|s| WorkspaceTheme::from_id(&s))
+                .unwrap_or(WorkspaceTheme::ModernDark),
         }
     }
 }
@@ -443,6 +471,8 @@ impl VectorDekorinApp {
                 }
             } else if i.key_pressed(Key::F1) {
                 self.shortcuts_dialog_open = true;
+            } else if cmd && i.key_pressed(Key::H) {
+                self.find_replace_text.open = true;
             } else if cmd && i.key_pressed(Key::I) {
                 self.import_asset();
             } else if cmd && i.key_pressed(Key::E) {
@@ -947,8 +977,8 @@ impl VectorDekorinApp {
     fn import_asset(&mut self) {
         if let Some(path) = rfd::FileDialog::new()
             .add_filter(
-                "CorelDRAW, Vector & Images",
-                &["cdr", "svg", "png", "jpg", "jpeg", "webp"],
+                "CorelDRAW, DXF, Vector & Images",
+                &["cdr", "dxf", "svg", "png", "jpg", "jpeg", "webp"],
             )
             .pick_file()
         {
@@ -964,6 +994,35 @@ impl VectorDekorinApp {
                 .to_string();
             let cx = self.doc.active_page().width_mm / 2.0;
             let cy = self.doc.active_page().height_mm / 2.0;
+
+            if ext == "dxf" {
+                match std::fs::read_to_string(&path) {
+                    Ok(text) => {
+                        let page_h = self.doc.active_page().height_mm;
+                        match vector_core::import_dxf(&text, page_h) {
+                            Ok(objs) => {
+                                let count = objs.len();
+                                let ids: Vec<Uuid> = objs.iter().map(|o| o.id).collect();
+                                let prev = self.doc.clone();
+                                self.doc.active_layer_mut().objects.extend(objs);
+                                self.history.push_snapshot("Import DXF", prev);
+                                self.selected_ids = ids;
+                                self.active_tool = ToolKind::Pick;
+                                self.canvas.zoom_to_all(&self.doc);
+                                self.status_message =
+                                    format!("Imported {} DXF entities from {}", count, path.display());
+                            }
+                            Err(e) => {
+                                self.status_message = format!("DXF import failed: {}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        self.status_message = format!("Read error: {}", e);
+                    }
+                }
+                return;
+            }
 
             let res = if ext == "cdr" {
                 import_cdr(&path, &name, cx, cy)
@@ -2144,6 +2203,11 @@ impl VectorDekorinApp {
                         self.print_merge.open = true;
                         ui.close_menu();
                     }
+                    ui.separator();
+                    if ui.button("Document Info & Preflight...").clicked() {
+                        self.preflight_dialog_open = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("Edit", |ui| {
                     if ui
@@ -2232,6 +2296,10 @@ impl VectorDekorinApp {
                         self.find_replace_color.open = true;
                         ui.close_menu();
                     }
+                    if ui.button("Find & Replace Text... (Ctrl+H)").clicked() {
+                        self.find_replace_text.open = true;
+                        ui.close_menu();
+                    }
                 });
                 ui.menu_button("View", |ui| {
                     if ui
@@ -2315,6 +2383,25 @@ impl VectorDekorinApp {
                         self.status_message =
                             format!("Renderer: {}", self.canvas.renderer.backend_name());
                     }
+                    ui.separator();
+                    ui.menu_button("Workspace Theme", |ui| {
+                        for th in [
+                            WorkspaceTheme::ModernDark,
+                            WorkspaceTheme::MediumGray,
+                            WorkspaceTheme::ClassicLight,
+                        ] {
+                            if ui
+                                .selectable_label(self.workspace_theme == th, th.label())
+                                .clicked()
+                            {
+                                self.workspace_theme = th;
+                                apply_workspace_theme(ctx, th);
+                                let _ = std::fs::write(app_data_dir().join("theme.txt"), th.id());
+                                self.status_message = format!("Theme: {}", th.label());
+                                ui.close_menu();
+                            }
+                        }
+                    });
                 });
                 ui.menu_button("Arrange", |ui| {
                     let has_sel = !self.selected_ids.is_empty();
@@ -2720,6 +2807,15 @@ impl VectorDekorinApp {
                 ui.separator();
                 ui.label(
                     egui::RichText::new("Drag between two points to draw a dimension line with measurement.")
+                        .weak()
+                        .small(),
+                );
+                return;
+            }
+            if self.active_tool == ToolKind::Connector {
+                ui.label(egui::RichText::new("Connector Tool (Flowchart):").strong());
+                ui.label(
+                    egui::RichText::new("Drag from one object to another for a right-angle arrow (hold Shift for straight connector).")
                         .weak()
                         .small(),
                 );
@@ -4725,6 +4821,7 @@ impl VectorDekorinApp {
                     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste (works across Tabs)"),
                     ("Ctrl+D", "Smart Duplicate (repeats offset & rotation)"),
                     ("Ctrl+A", "Select All Objects"),
+                    ("Ctrl+H", "Find & Replace Text (Across Pages)"),
                     ("Delete / Backspace", "Delete Selected"),
                     ("Arrow Keys", "Nudge 1 mm (Shift+Arrow = 10 mm)"),
                 ],
@@ -5021,12 +5118,174 @@ impl VectorDekorinApp {
             }
         }
     }
+
+    fn draw_find_replace_text_dialog(&mut self, ctx: &egui::Context) {
+        if !self.find_replace_text.open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.find_replace_text.open = false;
+            return;
+        }
+        let mut open = self.find_replace_text.open;
+        let mut do_replace = false;
+        egui::Window::new("Find & Replace Text (Ctrl+H)")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(380.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                egui::Grid::new("find_replace_text_grid")
+                    .num_columns(2)
+                    .spacing([10.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("Find:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_replace_text.find)
+                                .desired_width(240.0),
+                        );
+                        ui.end_row();
+                        ui.label("Replace with:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.find_replace_text.replace)
+                                .desired_width(240.0),
+                        );
+                        ui.end_row();
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.find_replace_text.case_sensitive, "Case Sensitive");
+                    ui.checkbox(&mut self.find_replace_text.all_pages, "All Pages");
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(
+                            !self.find_replace_text.find.is_empty(),
+                            egui::Button::new("Replace All"),
+                        )
+                        .clicked()
+                    {
+                        do_replace = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        self.find_replace_text.open = false;
+                    }
+                });
+            });
+        self.find_replace_text.open = open;
+        if do_replace {
+            let prev = self.doc.clone();
+            let count = vector_core::replace_document_text(
+                &mut self.doc,
+                &self.find_replace_text.find,
+                &self.find_replace_text.replace,
+                self.find_replace_text.case_sensitive,
+                self.find_replace_text.all_pages,
+            );
+            if count > 0 {
+                self.history.push_snapshot("Find & Replace Text", prev);
+                self.status_message = format!(
+                    "Replaced {} occurrence(s) of '{}'",
+                    count, self.find_replace_text.find
+                );
+            } else {
+                self.status_message = format!("No matches found for '{}'", self.find_replace_text.find);
+            }
+        }
+    }
+
+    fn draw_preflight_dialog(&mut self, ctx: &egui::Context) {
+        if !self.preflight_dialog_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.preflight_dialog_open = false;
+            return;
+        }
+        let report = vector_core::analyze_document_preflight(&self.doc);
+        let mut open = self.preflight_dialog_open;
+        egui::Window::new("Document Properties & Print Preflight")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new(format!("Document: {}", self.doc.name)).strong());
+                let page = self.doc.active_page();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Active Page: {} ({:.1} x {:.1} mm)",
+                        page.name, page.width_mm, page.height_mm
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.separator();
+
+                egui::Grid::new("preflight_stats_grid")
+                    .num_columns(2)
+                    .spacing([24.0, 4.0])
+                    .striped(true)
+                    .show(ui, |ui| {
+                        for (k, v) in [
+                            ("Pages", report.page_count.to_string()),
+                            ("Layers", report.layer_count.to_string()),
+                            ("Total Objects", report.total_objects.to_string()),
+                            ("Vector Shapes / Curves", report.curve_count.to_string()),
+                            ("Editable Text Objects", report.text_count.to_string()),
+                            ("Bitmaps / Images", report.bitmap_count.to_string()),
+                            ("Groups / PowerClips", format!("{} / {}", report.group_count, report.powerclip_count)),
+                            ("Unique Colors (Active Page)", report.color_count.to_string()),
+                        ] {
+                            ui.label(k);
+                            ui.label(egui::RichText::new(v).strong());
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(6.0);
+                ui.label(egui::RichText::new("Fonts Used:").strong());
+                if report.fonts_used.is_empty() {
+                    ui.label(egui::RichText::new("(No editable fonts)").small().weak());
+                } else {
+                    ui.label(report.fonts_used.join(", "));
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.label(egui::RichText::new("Print Preflight Check:").strong());
+                if report.warnings.is_empty() {
+                    ui.label(
+                        egui::RichText::new("OK — No print issues detected! Ready for PDF / Print.")
+                            .color(Color32::from_rgb(102, 187, 106))
+                            .strong(),
+                    );
+                } else {
+                    egui::ScrollArea::vertical()
+                        .id_salt("preflight_warn_scroll")
+                        .max_height(140.0)
+                        .show(ui, |ui| {
+                            for w in &report.warnings {
+                                ui.label(
+                                    egui::RichText::new(format!("! {}", w))
+                                        .color(Color32::from_rgb(255, 193, 7))
+                                        .small(),
+                                );
+                            }
+                        });
+                }
+            });
+        self.preflight_dialog_open = open;
+    }
 }
 
 impl eframe::App for VectorDekorinApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initialized_theme {
-            apply_corel_modern_dark(ctx);
+            apply_workspace_theme(ctx, self.workspace_theme);
             self.initialized_theme = true;
         }
 
@@ -5041,7 +5300,9 @@ impl eframe::App for VectorDekorinApp {
             || self.insert_code.open
             || self.copy_props.open
             || self.shortcuts_dialog_open
-            || self.print_merge.open;
+            || self.print_merge.open
+            || self.find_replace_text.open
+            || self.preflight_dialog_open;
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -5090,6 +5351,8 @@ impl eframe::App for VectorDekorinApp {
         self.draw_copy_props_dialog(ctx);
         self.draw_shortcuts_dialog(ctx);
         self.draw_print_merge_dialog(ctx);
+        self.draw_find_replace_text_dialog(ctx);
+        self.draw_preflight_dialog(ctx);
         match self
             .welcome_screen
             .show(ctx, &self.recent_files, autosave_path().exists())

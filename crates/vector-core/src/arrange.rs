@@ -1106,3 +1106,189 @@ pub fn shift_document_color_harmony(
     }
     total
 }
+
+// ============================================================================
+// Find & Replace Text (Ctrl+H)
+// ============================================================================
+
+fn replace_text_in_string(src: &str, find: &str, replace: &str, case_sensitive: bool) -> (String, usize) {
+    if find.is_empty() {
+        return (src.to_string(), 0);
+    }
+    if case_sensitive {
+        let count = src.matches(find).count();
+        if count == 0 {
+            (src.to_string(), 0)
+        } else {
+            (src.replace(find, replace), count)
+        }
+    } else {
+        let needle_lower = find.to_lowercase();
+        let mut out = String::new();
+        let mut rest = src;
+        let mut count = 0usize;
+        while let Some(pos) = rest.to_lowercase().find(&needle_lower) {
+            out.push_str(&rest[..pos]);
+            out.push_str(replace);
+            rest = &rest[pos + find.len()..];
+            count += 1;
+        }
+        if count == 0 {
+            (src.to_string(), 0)
+        } else {
+            out.push_str(rest);
+            (out, count)
+        }
+    }
+}
+
+fn replace_text_in_object(obj: &mut VectorObject, find: &str, replace: &str, case_sensitive: bool) -> usize {
+    let mut count = 0;
+    if let ShapeKind::Text(ref mut td) = obj.shape {
+        let (next, c) = replace_text_in_string(&td.content, find, replace, case_sensitive);
+        if c > 0 {
+            td.content = next;
+            count += c;
+        }
+    }
+    if let ShapeKind::Group(ref mut children) = obj.shape {
+        for c in children {
+            count += replace_text_in_object(c, find, replace, case_sensitive);
+        }
+    }
+    for inner in &mut obj.powerclip_contents {
+        count += replace_text_in_object(inner, find, replace, case_sensitive);
+    }
+    count
+}
+
+/// Replaces text occurrences across the active page or all pages in `doc`.
+pub fn replace_document_text(
+    doc: &mut Document,
+    find: &str,
+    replace: &str,
+    case_sensitive: bool,
+    all_pages: bool,
+) -> usize {
+    if find.is_empty() {
+        return 0;
+    }
+    let mut total = 0;
+    if all_pages {
+        for page in &mut doc.pages {
+            for layer in &mut page.layers {
+                for obj in &mut layer.objects {
+                    total += replace_text_in_object(obj, find, replace, case_sensitive);
+                }
+            }
+        }
+    } else {
+        for layer in &mut doc.active_page_mut().layers {
+            for obj in &mut layer.objects {
+                total += replace_text_in_object(obj, find, replace, case_sensitive);
+            }
+        }
+    }
+    total
+}
+
+// ============================================================================
+// Document Properties & Print Preflight Analyzer
+// ============================================================================
+
+#[derive(Debug, Clone, Default)]
+pub struct DocumentPreflightReport {
+    pub page_count: usize,
+    pub layer_count: usize,
+    pub total_objects: usize,
+    pub curve_count: usize,
+    pub text_count: usize,
+    pub bitmap_count: usize,
+    pub group_count: usize,
+    pub powerclip_count: usize,
+    pub fonts_used: Vec<String>,
+    pub color_count: usize,
+    pub warnings: Vec<String>,
+}
+
+fn inspect_preflight_obj(obj: &VectorObject, report: &mut DocumentPreflightReport) {
+    report.total_objects += 1;
+    if !obj.powerclip_contents.is_empty() {
+        report.powerclip_count += 1;
+        for inner in &obj.powerclip_contents {
+            inspect_preflight_obj(inner, report);
+        }
+    }
+    if let Some(ref st) = obj.style.stroke {
+        if st.width_mm > 0.0 && st.width_mm < 0.15 {
+            report.warnings.push(format!(
+                "Hairline outline ({:.2} mm) on '{}' — may be too thin for offset print",
+                st.width_mm, obj.name
+            ));
+        }
+    }
+    match &obj.shape {
+        ShapeKind::Text(td) => {
+            report.text_count += 1;
+            if !report.fonts_used.contains(&td.font_family) {
+                report.fonts_used.push(td.font_family.clone());
+            }
+        }
+        ShapeKind::Bitmap(bd) => {
+            report.bitmap_count += 1;
+            let dpi_x = if bd.width_mm > 0.1 {
+                (bd.width_px as f64) / (bd.width_mm / 25.4)
+            } else {
+                300.0
+            };
+            let dpi_y = if bd.height_mm > 0.1 {
+                (bd.height_px as f64) / (bd.height_mm / 25.4)
+            } else {
+                300.0
+            };
+            let eff_dpi = dpi_x.min(dpi_y);
+            if eff_dpi < 150.0 {
+                report.warnings.push(format!(
+                    "Low-resolution bitmap '{}' ({:.0} DPI < 150 DPI recommended for print)",
+                    obj.name, eff_dpi
+                ));
+            }
+        }
+        ShapeKind::Group(children) => {
+            report.group_count += 1;
+            for c in children {
+                inspect_preflight_obj(c, report);
+            }
+        }
+        ShapeKind::Path(_)
+        | ShapeKind::Rectangle { .. }
+        | ShapeKind::Ellipse { .. }
+        | ShapeKind::Polygon { .. } => {
+            report.curve_count += 1;
+        }
+    }
+}
+
+/// Computes CorelDRAW-style Document Properties & Print Preflight diagnostics.
+pub fn analyze_document_preflight(doc: &Document) -> DocumentPreflightReport {
+    let mut report = DocumentPreflightReport {
+        page_count: doc.pages.len(),
+        color_count: collect_document_colors(doc).len(),
+        ..Default::default()
+    };
+    for page in &doc.pages {
+        report.layer_count += page.layers.len();
+        for layer in &page.layers {
+            for obj in &layer.objects {
+                inspect_preflight_obj(obj, &mut report);
+            }
+        }
+    }
+    if report.text_count > 0 {
+        report.warnings.push(format!(
+            "{} editable text object(s) not converted to curves (Convert to Curves / Ctrl+Q before sending to print shop)",
+            report.text_count
+        ));
+    }
+    report
+}

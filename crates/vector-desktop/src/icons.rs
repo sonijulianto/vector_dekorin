@@ -351,6 +351,16 @@ fn draw_tool_glyph(
             painter.line_segment([p(0.86, 0.50), p(0.72, 0.38)], Stroke::new(1.4_f32, accent));
             painter.line_segment([p(0.86, 0.50), p(0.72, 0.62)], Stroke::new(1.4_f32, accent));
         }
+        ToolKind::Connector => {
+            // Right-angle elbow connector linking two boxes with an arrow
+            let b1 = Rect::from_min_max(p(0.08, 0.14), p(0.34, 0.40));
+            let b2 = Rect::from_min_max(p(0.66, 0.60), p(0.92, 0.86));
+            painter.rect_stroke(b1, 1.0, Stroke::new(1.2_f32, fg));
+            painter.rect_stroke(b2, 1.0, Stroke::new(1.2_f32, fg));
+            let elbow = vec![p(0.34, 0.27), p(0.50, 0.27), p(0.50, 0.73), p(0.66, 0.73)];
+            painter.add(Shape::line(elbow, Stroke::new(1.6_f32, accent)));
+            painter.circle_filled(p(0.64, 0.73), 2.0, accent);
+        }
         ToolKind::Contour => {
             let outer = Rect::from_min_max(p(0.08, 0.08), p(0.92, 0.92));
             let mid = Rect::from_min_max(p(0.24, 0.24), p(0.76, 0.76));
