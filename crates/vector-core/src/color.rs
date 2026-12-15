@@ -109,3 +109,33 @@ pub fn default_palette() -> Vec<(&'static str, Color)> {
         ("Gold", Color::rgb(255, 194, 14)),
     ]
 }
+
+/// Parses a standard GIMP / Inkscape / Corel `.gpl` color palette file into `(name, Color)` entries.
+pub fn parse_gpl_palette(gpl_text: &str) -> Vec<(String, Color)> {
+    let mut out = Vec::new();
+    for line in gpl_text.lines() {
+        let t = line.trim();
+        if t.is_empty()
+            || t.starts_with('#')
+            || t.starts_with("GIMP")
+            || t.starts_with("Name:")
+            || t.starts_with("Columns:")
+        {
+            continue;
+        }
+        let mut parts = t.split_whitespace();
+        let (Some(rs), Some(gs), Some(bs)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(r), Ok(g), Ok(b)) = (rs.parse::<u8>(), gs.parse::<u8>(), bs.parse::<u8>()) {
+            let rest: Vec<&str> = parts.collect();
+            let name = if rest.is_empty() {
+                Color::rgb(r, g, b).to_hex()
+            } else {
+                rest.join(" ")
+            };
+            out.push((name, Color::rgb(r, g, b)));
+        }
+    }
+    out
+}

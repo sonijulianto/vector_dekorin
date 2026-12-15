@@ -64,4 +64,40 @@ impl History {
             false
         }
     }
+
+    /// Returns undo entry labels from oldest (index 0) to most recent.
+    pub fn undo_labels(&self) -> Vec<&str> {
+        self.undo_stack.iter().map(|(l, _)| l.as_str()).collect()
+    }
+
+    /// Returns redo entry labels from next-to-redo (index 0) to furthest future state.
+    pub fn redo_labels(&self) -> Vec<&str> {
+        self.redo_stack.iter().rev().map(|(l, _)| l.as_str()).collect()
+    }
+
+    /// Undoes `steps` times (e.g. clicking an earlier entry in the History docker).
+    pub fn undo_steps(&mut self, steps: usize, current: &mut Document) -> usize {
+        let mut done = 0;
+        for _ in 0..steps {
+            if self.undo(current) {
+                done += 1;
+            } else {
+                break;
+            }
+        }
+        done
+    }
+
+    /// Redoes `steps` times (e.g. clicking a future entry in the History docker).
+    pub fn redo_steps(&mut self, steps: usize, current: &mut Document) -> usize {
+        let mut done = 0;
+        for _ in 0..steps {
+            if self.redo(current) {
+                done += 1;
+            } else {
+                break;
+            }
+        }
+        done
+    }
 }

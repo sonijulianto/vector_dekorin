@@ -14,13 +14,14 @@ pub mod text;
 pub use arrange::{
     align_objects, analyze_document_preflight, apply_print_merge_to_document,
     apply_transform_repeat, build_selected_only_document, collect_document_colors,
-    distribute_objects, extract_powerclip, group_objects, hsl_to_rgb, mirror_objects,
-    parse_csv_merge, powerclip_inside, reorder_object, replace_document_color,
+    create_symmetry_group, distribute_objects, extract_powerclip, group_objects, hsl_to_rgb,
+    mirror_objects, parse_csv_merge, powerclip_inside, reorder_object, replace_document_color,
     replace_document_text, rgb_to_hsl, shift_document_color_harmony, ungroup_object, AlignMode,
-    CsvMergeData, DistributeMode, DocumentPreflightReport, OrderOp, TransformRepeatOp,
+    CsvMergeData, DistributeMode, DocumentPreflightReport, OrderOp, SymmetryMode,
+    TransformRepeatOp,
 };
 pub use barcode::{generate_barcode_object, generate_qr_code_object};
-pub use color::{cmyk_palette, default_palette, Color};
+pub use color::{cmyk_palette, default_palette, parse_gpl_palette, Color};
 pub use command::History;
 pub use document::{Document, Guideline, GuidelineOrientation, Layer, Page, SnapSettings, Unit};
 pub use effects::{
@@ -28,8 +29,9 @@ pub use effects::{
     build_block_shadow_object, build_calligraphic_stroke_path, build_common_shape_object,
     build_common_shape_path, build_live_contour_objects, build_parallel_dimension_object,
     build_spiral_object, build_spiral_path, build_table_object, create_blend, create_contour,
-    detach_text_from_path, fit_text_to_path, sculpt_object_with_brush, simplify_freehand_to_path,
-    CommonShapePreset, EnvelopePreset, SpiralKind,
+    detach_text_from_path, fit_text_to_path, reduce_path_nodes, reverse_path_direction,
+    sculpt_object_with_brush, simplify_freehand_to_path, toggle_path_closed, CommonShapePreset,
+    EnvelopePreset, SpiralKind,
 };
 pub use io::{
     apply_bitmap_effect, export_dxf, export_pdf, export_pdf_with_options, export_svg,
@@ -857,5 +859,59 @@ mod tests {
 
         let svg = export_svg(&doc, &FontEngine::default());
         assert!(svg.contains("url(#mesh_"));
+    }
+
+    #[test]
+    fn history_jump_symmetry_curve_cleanup_and_gpl_palette_work() {
+        // 1. History jump
+        let mut doc = Document::default();
+        let mut hist = History::default();
+        for i in 0..3 {
+            let prev = doc.clone();
+            doc.active_layer_mut()
+                .objects
+                .push(VectorObject::new(format!("R{}", i), ShapeKind::rect(10.0, 10.0), 50.0, 50.0));
+            hist.push_snapshot(format!("Add R{}", i), prev);
+        }
+        assert_eq!(hist.undo_labels().len(), 3);
+        assert_eq!(hist.undo_steps(2, &mut doc), 2);
+        assert_eq!(doc.active_layer_mut().objects.len(), 1);
+        assert_eq!(hist.redo_labels().len(), 2);
+        assert_eq!(hist.redo_steps(1, &mut doc), 1);
+        assert_eq!(doc.active_layer_mut().objects.len(), 2);
+
+        // 2. Symmetry
+        let base = VectorObject::new("Petal", ShapeKind::ellipse(10.0, 20.0), 100.0, 100.0);
+        let mandala = create_symmetry_group(&base, SymmetryMode::Radial6, 2.0);
+        if let ShapeKind::Group(ref children) = mandala.shape {
+            assert_eq!(children.len(), 6);
+        } else {
+            panic!("expected Group");
+        }
+
+        // 3. Curve cleanup
+        let mut curve = VectorObject::new(
+            "Poly",
+            ShapeKind::Path(VectorPath {
+                subpaths: vec![SubPath {
+                    nodes: (0..20).map(|i| Node::corner(i as f64, 0.0)).collect(),
+                    closed: false,
+                }],
+            }),
+            50.0,
+            50.0,
+        );
+        let (before, after) = reduce_path_nodes(&mut curve, 0.5).expect("reduce");
+        assert_eq!(before, 20);
+        assert!(after < before);
+        assert!(toggle_path_closed(&mut curve));
+        assert!(reverse_path_direction(&mut curve));
+
+        // 4. GPL palette parser
+        let gpl = "GIMP Palette\nName: Dekorin\n#\n255 0 0 Brand Red\n0 174 239 Cyan\n";
+        let pal = parse_gpl_palette(gpl);
+        assert_eq!(pal.len(), 2);
+        assert_eq!(pal[0].0, "Brand Red");
+        assert_eq!(pal[0].1, Color::rgb(255, 0, 0));
     }
 }

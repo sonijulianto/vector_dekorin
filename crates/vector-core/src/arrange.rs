@@ -1317,3 +1317,94 @@ pub fn analyze_document_preflight(doc: &Document) -> DocumentPreflightReport {
     }
     report
 }
+
+// ============================================================================
+// Symmetry / Mirror & Radial Mandala Creator (CorelDRAW Symmetry)
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymmetryMode {
+    MirrorHorizontal,
+    MirrorVertical,
+    Radial4,
+    Radial6,
+    Radial8,
+}
+
+/// Creates a symmetrical `Group` from `obj` (horizontal/vertical mirror pair or radial mandala).
+pub fn create_symmetry_group(obj: &VectorObject, mode: SymmetryMode, gap_mm: f64) -> VectorObject {
+    let bounds = obj.world_bounds();
+    let cx = (bounds.x0 + bounds.x1) * 0.5;
+    let gap = gap_mm.max(0.0);
+
+    let mut children: Vec<VectorObject> = Vec::new();
+    match mode {
+        SymmetryMode::MirrorHorizontal => {
+            let axis_x = bounds.x1 + gap * 0.5;
+            let a = obj.clone();
+            let mut b = obj.clone();
+            b.id = Uuid::new_v4();
+            let mirror = Affine::translate((axis_x, 0.0))
+                * Affine::scale_non_uniform(-1.0, 1.0)
+                * Affine::translate((-axis_x, 0.0));
+            b.set_affine(mirror * b.affine());
+            children.push(a);
+            children.push(b);
+        }
+        SymmetryMode::MirrorVertical => {
+            let axis_y = bounds.y1 + gap * 0.5;
+            let a = obj.clone();
+            let mut b = obj.clone();
+            b.id = Uuid::new_v4();
+            let mirror = Affine::translate((0.0, axis_y))
+                * Affine::scale_non_uniform(1.0, -1.0)
+                * Affine::translate((0.0, -axis_y));
+            b.set_affine(mirror * b.affine());
+            children.push(a);
+            children.push(b);
+        }
+        SymmetryMode::Radial4 | SymmetryMode::Radial6 | SymmetryMode::Radial8 => {
+            let count = match mode {
+                SymmetryMode::Radial4 => 4usize,
+                SymmetryMode::Radial6 => 6usize,
+                _ => 8usize,
+            };
+            // Pivot slightly below the object so petals/ornaments radiate outward cleanly
+            let pivot_x = cx;
+            let pivot_y = bounds.y1 + gap + bounds.height() * 0.15;
+            for k in 0..count {
+                let mut copy = obj.clone();
+                copy.id = Uuid::new_v4();
+                let ang = (k as f64 / count as f64) * std::f64::consts::TAU;
+                let rot = Affine::translate((pivot_x, pivot_y))
+                    * Affine::rotate(ang)
+                    * Affine::translate((-pivot_x, -pivot_y));
+                copy.set_affine(rot * copy.affine());
+                children.push(copy);
+            }
+        }
+    }
+
+    // Center the group around the union bounds of all generated children
+    let mut union = children[0].world_bounds();
+    for c in &children[1..] {
+        union = union.union(c.world_bounds());
+    }
+    let gcx = (union.x0 + union.x1) * 0.5;
+    let gcy = (union.y0 + union.y1) * 0.5;
+    for c in &mut children {
+        c.translate(-gcx, -gcy);
+    }
+
+    let label = match mode {
+        SymmetryMode::MirrorHorizontal => format!("{} (Symmetry H)", obj.name),
+        SymmetryMode::MirrorVertical => format!("{} (Symmetry V)", obj.name),
+        SymmetryMode::Radial4 => format!("{} (Radial 4x)", obj.name),
+        SymmetryMode::Radial6 => format!("{} (Radial 6x)", obj.name),
+        SymmetryMode::Radial8 => format!("{} (Mandala 8x)", obj.name),
+    };
+    let mut group = VectorObject::new(label, ShapeKind::Group(children), gcx, gcy);
+    group.style.fill = None;
+    group.style.stroke = None;
+    group
+}

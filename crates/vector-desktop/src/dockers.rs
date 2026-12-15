@@ -283,6 +283,7 @@ pub enum DockerTab {
     Symbols,
     ColorHarmony,
     Styles,
+    History,
 }
 
 pub struct DockerContext<'a> {
@@ -310,6 +311,7 @@ impl<'a> TabViewer for DockerContext<'a> {
             DockerTab::Symbols => "Symbols".into(),
             DockerTab::ColorHarmony => "Color Harmony".into(),
             DockerTab::Styles => "Object Styles".into(),
+            DockerTab::History => "History".into(),
         }
     }
 
@@ -322,6 +324,7 @@ impl<'a> TabViewer for DockerContext<'a> {
             DockerTab::Symbols => self.draw_symbols(ui),
             DockerTab::ColorHarmony => self.draw_color_harmony(ui),
             DockerTab::Styles => self.draw_object_styles(ui),
+            DockerTab::History => self.draw_history_docker(ui),
         }
     }
 }
@@ -2854,6 +2857,86 @@ impl<'a> DockerContext<'a> {
                 self.transform_state.object_styles.remove(idx);
                 save_object_styles(&self.transform_state.object_styles);
             }
+        }
+    }
+
+    fn draw_history_docker(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new("Undo History Timeline").strong());
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(self.history.can_undo(), egui::Button::new("Undo (Ctrl+Z)"))
+                .clicked()
+            {
+                self.history.undo(self.doc);
+                self.selected_ids.clear();
+            }
+            if ui
+                .add_enabled(self.history.can_redo(), egui::Button::new("Redo"))
+                .clicked()
+            {
+                self.history.redo(self.doc);
+                self.selected_ids.clear();
+            }
+        });
+        ui.separator();
+
+        let undo_labels: Vec<String> = self
+            .history
+            .undo_labels()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+        let redo_labels: Vec<String> = self
+            .history
+            .redo_labels()
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect();
+
+        let mut undo_n: Option<usize> = None;
+        let mut redo_n: Option<usize> = None;
+
+        egui::ScrollArea::vertical()
+            .id_salt("history_docker_scroll")
+            .show(ui, |ui| {
+                if undo_labels.is_empty() && redo_labels.is_empty() {
+                    ui.label(egui::RichText::new("(No edits recorded yet)").small().weak());
+                    return;
+                }
+                let u_len = undo_labels.len();
+                if u_len > 0 {
+                    if ui
+                        .selectable_label(false, "0. Initial Document State")
+                        .on_hover_text("Click to undo all changes")
+                        .clicked()
+                    {
+                        undo_n = Some(u_len);
+                    }
+                }
+                for (i, label) in undo_labels.iter().enumerate() {
+                    let is_current = i + 1 == u_len;
+                    let text = format!("{}. {}", i + 1, label);
+                    let resp = ui.selectable_label(is_current, text);
+                    if resp.clicked() && !is_current {
+                        // Jumping back to state after action `i` requires undoing `(u_len - 1 - i)` steps
+                        undo_n = Some(u_len - 1 - i);
+                    }
+                }
+                for (j, label) in redo_labels.iter().enumerate() {
+                    let text = egui::RichText::new(format!("{}. {} (Redo)", u_len + j + 1, label))
+                        .color(egui::Color32::from_rgb(135, 140, 150));
+                    if ui.selectable_label(false, text).clicked() {
+                        redo_n = Some(j + 1);
+                    }
+                }
+            });
+
+        if let Some(n) = undo_n {
+            self.history.undo_steps(n, self.doc);
+            self.selected_ids.clear();
+        } else if let Some(n) = redo_n {
+            self.history.redo_steps(n, self.doc);
+            self.selected_ids.clear();
         }
     }
 }

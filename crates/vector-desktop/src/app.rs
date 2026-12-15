@@ -28,6 +28,13 @@ use crate::tools::ToolKind;
 use crate::welcome_screen::{WelcomeAction, WelcomeScreenState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaletteMode {
+    Rgb,
+    Cmyk,
+    Custom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormat {
     Png,
     Jpg,
@@ -272,7 +279,11 @@ pub struct VectorDekorinApp {
     status_message: String,
     initialized_theme: bool,
     font_engine: FontEngine,
-    use_cmyk_palette: bool,
+    palette_mode: PaletteMode,
+    custom_palette: Vec<(String, Color)>,
+    nudge_mm: f64,
+    super_nudge_mm: f64,
+    reduce_nodes_tol_mm: f64,
     export_dialog: ExportDialog,
     print_dialog: PrintDialogState,
     contour_dir: ContourDirection,
@@ -379,12 +390,17 @@ impl Default for VectorDekorinApp {
                 DockerTab::Symbols,
                 DockerTab::ColorHarmony,
                 DockerTab::Styles,
+                DockerTab::History,
             ]),
             current_file: None,
             status_message: "Ready".to_string(),
             initialized_theme: false,
             font_engine: FontEngine::default(),
-            use_cmyk_palette: false,
+            palette_mode: PaletteMode::Rgb,
+            custom_palette: load_custom_palette(),
+            nudge_mm: 1.0,
+            super_nudge_mm: 10.0,
+            reduce_nodes_tol_mm: 0.8,
             export_dialog: ExportDialog::default(),
             print_dialog: PrintDialogState::default(),
             contour_dir: ContourDirection::Outside,
@@ -485,6 +501,8 @@ impl VectorDekorinApp {
                 self.print_dialog.open_dialog();
             } else if cmd && i.key_pressed(Key::D) {
                 self.duplicate_selected();
+            } else if cmd && shift && i.key_pressed(Key::C) {
+                self.copy_selection_as_png_to_clipboard();
             } else if cmd && i.key_pressed(Key::C) {
                 self.copy_selected();
             } else if cmd && i.key_pressed(Key::X) {
@@ -494,13 +512,17 @@ impl VectorDekorinApp {
             } else if cmd && i.key_pressed(Key::A) {
                 self.select_all();
             } else if i.key_pressed(Key::ArrowLeft) {
-                self.nudge_selected(if shift { -10.0 } else { -1.0 }, 0.0);
+                let step = if shift { self.super_nudge_mm } else { self.nudge_mm };
+                self.nudge_selected(-step, 0.0);
             } else if i.key_pressed(Key::ArrowRight) {
-                self.nudge_selected(if shift { 10.0 } else { 1.0 }, 0.0);
+                let step = if shift { self.super_nudge_mm } else { self.nudge_mm };
+                self.nudge_selected(step, 0.0);
             } else if i.key_pressed(Key::ArrowUp) {
-                self.nudge_selected(0.0, if shift { -10.0 } else { -1.0 });
+                let step = if shift { self.super_nudge_mm } else { self.nudge_mm };
+                self.nudge_selected(0.0, -step);
             } else if i.key_pressed(Key::ArrowDown) {
-                self.nudge_selected(0.0, if shift { 10.0 } else { 1.0 });
+                let step = if shift { self.super_nudge_mm } else { self.nudge_mm };
+                self.nudge_selected(0.0, step);
             } else if cmd && i.key_pressed(Key::Q) {
                 self.convert_selected_to_curves();
             } else if cmd && i.key_pressed(Key::G) {
@@ -2262,6 +2284,10 @@ impl VectorDekorinApp {
                         self.copy_selected();
                         ui.close_menu();
                     }
+                    if ui.button("Copy as PNG Image (Ctrl+Shift+C)").clicked() {
+                        self.copy_selection_as_png_to_clipboard();
+                        ui.close_menu();
+                    }
                     if ui
                         .add_enabled(!self.clipboard.is_empty(), egui::Button::new("Paste (Ctrl+V)"))
                         .clicked()
@@ -2625,6 +2651,21 @@ impl VectorDekorinApp {
                         {
                             self.mirror_selected(false);
                             ui.close_menu();
+                        }
+                    });
+                    ui.menu_button("Create Symmetry", |ui| {
+                        let one_sel = self.selected_ids.len() == 1;
+                        for (label, mode) in [
+                            ("Mirror Left-Right Pair", vector_core::SymmetryMode::MirrorHorizontal),
+                            ("Mirror Top-Bottom Pair", vector_core::SymmetryMode::MirrorVertical),
+                            ("Radial 4-Way Symmetry", vector_core::SymmetryMode::Radial4),
+                            ("Radial 6-Way Ornament", vector_core::SymmetryMode::Radial6),
+                            ("Radial 8-Way Mandala", vector_core::SymmetryMode::Radial8),
+                        ] {
+                            if ui.add_enabled(one_sel, egui::Button::new(label)).clicked() {
+                                self.create_symmetry_for_selected(mode);
+                                ui.close_menu();
+                            }
                         }
                     });
                     let can_dist = self.selected_ids.len() >= 3;
@@ -3023,6 +3064,61 @@ impl VectorDekorinApp {
                 }
                 return;
             }
+            if self.active_tool == ToolKind::Shape && self.selected_ids.len() == 1 {
+                let id = self.selected_ids[0];
+                let node_count = self.doc.find_object(id).and_then(|o| {
+                    if let ShapeKind::Path(ref vp) = o.shape {
+                        Some(vp.subpaths.iter().map(|s| s.nodes.len()).sum::<usize>())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(nc) = node_count {
+                    ui.label(egui::RichText::new(format!("Curve ({} nodes):", nc)).strong());
+                    ui.add(
+                        egui::DragValue::new(&mut self.reduce_nodes_tol_mm)
+                            .speed(0.1)
+                            .range(0.05..=10.0)
+                            .prefix("Tol: ")
+                            .suffix(" mm"),
+                    );
+                    if ui
+                        .button("Reduce Nodes")
+                        .on_hover_text("Simplify curve nodes for smoother cutting plotter paths")
+                        .clicked()
+                    {
+                        let prev = self.doc.clone();
+                        if let Some(obj) = self.doc.find_object_mut(id) {
+                            if let Some((b, a)) =
+                                vector_core::reduce_path_nodes(obj, self.reduce_nodes_tol_mm)
+                            {
+                                self.history.push_snapshot("Reduce Nodes", prev);
+                                self.status_message = format!("Reduced nodes: {} -> {}", b, a);
+                            }
+                        }
+                    }
+                    if ui.button("Close/Open").clicked() {
+                        let prev = self.doc.clone();
+                        if let Some(obj) = self.doc.find_object_mut(id) {
+                            if vector_core::toggle_path_closed(obj) {
+                                self.history.push_snapshot("Toggle Curve Closed", prev);
+                                self.status_message = "Toggled curve open/closed".to_string();
+                            }
+                        }
+                    }
+                    if ui.button("Reverse").clicked() {
+                        let prev = self.doc.clone();
+                        if let Some(obj) = self.doc.find_object_mut(id) {
+                            if vector_core::reverse_path_direction(obj) {
+                                self.history.push_snapshot("Reverse Curve Direction", prev);
+                                self.status_message = "Reversed curve direction".to_string();
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+
             if self.active_tool == ToolKind::TwoPointLine {
                 ui.label(egui::RichText::new("2-Point Line Tool:").strong());
                 ui.label(
@@ -4008,6 +4104,23 @@ impl VectorDekorinApp {
             ui.selectable_value(&mut self.doc.unit, Unit::Centimeters, "cm");
             ui.selectable_value(&mut self.doc.unit, Unit::Pixels, "px");
             ui.separator();
+            ui.add(
+                egui::DragValue::new(&mut self.nudge_mm)
+                    .speed(0.1)
+                    .range(0.05..=100.0)
+                    .prefix("Nudge: ")
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Arrow key nudge distance");
+            ui.add(
+                egui::DragValue::new(&mut self.super_nudge_mm)
+                    .speed(0.5)
+                    .range(0.5..=250.0)
+                    .prefix("Shift: ")
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Shift+Arrow super nudge distance");
+            ui.separator();
             ui.label(format!("Tool: {}", self.active_tool.label()));
         });
     }
@@ -4194,19 +4307,74 @@ impl VectorDekorinApp {
                     }
 
                     ui.add_space(4.0);
-                    let pal_label = if self.use_cmyk_palette { "CMYK" } else { "RGB" };
+                    let pal_label = match self.palette_mode {
+                        PaletteMode::Rgb => "RGB",
+                        PaletteMode::Cmyk => "CMYK",
+                        PaletteMode::Custom => "CUST",
+                    };
                     if ui
                         .small_button(pal_label)
-                        .on_hover_text("Switch RGB / CMYK Palette")
+                        .on_hover_text("Cycle RGB / CMYK / Custom Brand Palette")
                         .clicked()
                     {
-                        self.use_cmyk_palette = !self.use_cmyk_palette;
+                        self.palette_mode = match self.palette_mode {
+                            PaletteMode::Rgb => PaletteMode::Cmyk,
+                            PaletteMode::Cmyk => PaletteMode::Custom,
+                            PaletteMode::Custom => PaletteMode::Rgb,
+                        };
+                    }
+                    if self.palette_mode == PaletteMode::Custom {
+                        if ui
+                            .small_button("+")
+                            .on_hover_text("Add selected object's fill color to Custom Palette")
+                            .clicked()
+                        {
+                            if let Some(&sid) = self.selected_ids.first() {
+                                if let Some(c) = self
+                                    .doc
+                                    .find_object(sid)
+                                    .and_then(|o| o.style.solid_color())
+                                {
+                                    self.custom_palette.push((c.to_hex(), c));
+                                    save_custom_palette(&self.custom_palette);
+                                    self.status_message =
+                                        format!("Added {} to Custom Palette", c.to_hex());
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button("GPL")
+                            .on_hover_text("Import .gpl (GIMP/Inkscape/Corel) color palette")
+                            .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .add_filter("GPL Palette", &["gpl", "txt"])
+                                .pick_file()
+                            {
+                                if let Ok(txt) = std::fs::read_to_string(&path) {
+                                    let imported = vector_core::parse_gpl_palette(&txt);
+                                    if !imported.is_empty() {
+                                        let n = imported.len();
+                                        self.custom_palette = imported;
+                                        save_custom_palette(&self.custom_palette);
+                                        self.status_message =
+                                            format!("Imported {} colors from GPL palette", n);
+                                    }
+                                }
+                            }
+                        }
                     }
                     ui.add_space(2.0);
-                    let palette = if self.use_cmyk_palette {
-                        cmyk_palette()
-                    } else {
-                        default_palette()
+                    let palette: Vec<(String, Color)> = match self.palette_mode {
+                        PaletteMode::Cmyk => cmyk_palette()
+                            .into_iter()
+                            .map(|(n, c)| (n.to_string(), c))
+                            .collect(),
+                        PaletteMode::Rgb => default_palette()
+                            .into_iter()
+                            .map(|(n, c)| (n.to_string(), c))
+                            .collect(),
+                        PaletteMode::Custom => self.custom_palette.clone(),
                     };
                     egui::ScrollArea::vertical().show(ui, |ui| {
                         for (name, color) in palette {
@@ -4952,6 +5120,7 @@ impl VectorDekorinApp {
                 &[
                     ("Ctrl+Z / Ctrl+Shift+Z", "Undo / Redo"),
                     ("Ctrl+C / Ctrl+X / Ctrl+V", "Copy / Cut / Paste (works across Tabs)"),
+                    ("Ctrl+Shift+C", "Copy Selection / Page as PNG to System Clipboard"),
                     ("Ctrl+D", "Smart Duplicate (repeats offset & rotation)"),
                     ("Ctrl+A", "Select All Objects"),
                     ("Ctrl+H", "Find & Replace Text (Across Pages)"),
@@ -5688,6 +5857,107 @@ impl VectorDekorinApp {
         } else {
             self.rename_page_dialog = Some((idx, name));
         }
+    }
+
+    fn create_symmetry_for_selected(&mut self, mode: vector_core::SymmetryMode) {
+        if self.selected_ids.len() != 1 {
+            return;
+        }
+        let id = self.selected_ids[0];
+        let Some(obj) = self.doc.find_object(id).cloned() else {
+            return;
+        };
+        let sym = vector_core::create_symmetry_group(&obj, mode, 2.0);
+        let sid = sym.id;
+        let prev = self.doc.clone();
+        for layer in &mut self.doc.active_page_mut().layers {
+            if let Some(pos) = layer.objects.iter().position(|o| o.id == id) {
+                layer.objects[pos] = sym;
+                break;
+            }
+        }
+        self.history.push_snapshot("Create Symmetry", prev);
+        self.selected_ids = vec![sid];
+        self.status_message = "Created symmetrical group".to_string();
+    }
+
+    fn copy_selection_as_png_to_clipboard(&mut self) {
+        let selected_doc = if !self.selected_ids.is_empty() {
+            build_selected_only_document(&self.doc, &self.selected_ids, &self.font_engine, 2.0)
+        } else {
+            None
+        };
+        let target_doc = selected_doc.as_ref().unwrap_or(&self.doc);
+        let transparent = selected_doc.is_some();
+        match export_png_bytes(target_doc, &self.font_engine, 150.0, transparent) {
+            Ok(bytes) => {
+                let tmp = std::env::temp_dir().join("vector_dekorin_clip.png");
+                if let Err(e) = std::fs::write(&tmp, &bytes) {
+                    self.status_message = format!("Clipboard temp write failed: {}", e);
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                let ok = std::process::Command::new("osascript")
+                    .arg("-e")
+                    .arg(format!(
+                        "set the clipboard to (read (POSIX file \"{}\") as «class PNGf»)",
+                        tmp.display()
+                    ))
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                #[cfg(target_os = "windows")]
+                let ok = std::process::Command::new("powershell")
+                    .args([
+                        "-NoProfile",
+                        "-Command",
+                        &format!(
+                            "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.Clipboard]::SetImage([System.Drawing.Image]::FromFile('{}'))",
+                            tmp.display()
+                        ),
+                    ])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                let ok = false;
+
+                if ok {
+                    self.status_message = "Copied PNG image to system clipboard!".to_string();
+                } else {
+                    self.status_message =
+                        format!("Saved clipboard PNG at {} (OS clipboard unavailable)", tmp.display());
+                }
+            }
+            Err(e) => {
+                self.status_message = format!("Copy PNG failed: {}", e);
+            }
+        }
+    }
+}
+
+fn load_custom_palette() -> Vec<(String, Color)> {
+    let p = app_data_dir().join("custom_palette.json");
+    if let Ok(raw) = std::fs::read_to_string(p) {
+        if let Ok(list) = serde_json::from_str::<Vec<(String, Color)>>(&raw) {
+            if !list.is_empty() {
+                return list;
+            }
+        }
+    }
+    vec![
+        ("Dekorin Green".to_string(), Color::rgb(46, 125, 50)),
+        ("Dekorin Gold".to_string(), Color::rgb(255, 193, 7)),
+        ("Dekorin Navy".to_string(), Color::rgb(21, 52, 98)),
+        ("Promo Red".to_string(), Color::rgb(229, 57, 53)),
+        ("Warm Cream".to_string(), Color::rgb(248, 243, 230)),
+        ("Charcoal".to_string(), Color::rgb(38, 42, 48)),
+    ]
+}
+
+fn save_custom_palette(list: &[(String, Color)]) {
+    if let Ok(json) = serde_json::to_string_pretty(list) {
+        let _ = std::fs::write(app_data_dir().join("custom_palette.json"), json);
     }
 }
 

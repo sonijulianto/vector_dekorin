@@ -1580,3 +1580,66 @@ pub fn sculpt_object_with_brush(
         false
     }
 }
+
+/// Simplifies a `ShapeKind::Path` using Ramer-Douglas-Peucker node reduction (CorelDRAW Reduce Nodes).
+/// Returns `Some((before_nodes, after_nodes))` if the object is a path.
+pub fn reduce_path_nodes(obj: &mut VectorObject, tolerance_mm: f64) -> Option<(usize, usize)> {
+    let ShapeKind::Path(ref mut vp) = obj.shape else {
+        return None;
+    };
+    let before: usize = vp.subpaths.iter().map(|s| s.nodes.len()).sum();
+    let tol = tolerance_mm.max(0.05);
+    for sp in &mut vp.subpaths {
+        if sp.nodes.len() <= 3 {
+            continue;
+        }
+        let pts: Vec<Point> = sp.nodes.iter().map(|n| Point::new(n.pos[0], n.pos[1])).collect();
+        if let Some((simplified, center)) = simplify_freehand_to_path(&pts, tol) {
+            if let Some(mut first_sp) = simplified.subpaths.into_iter().next() {
+                if first_sp.nodes.len() >= 2 {
+                    for n in &mut first_sp.nodes {
+                        n.pos[0] += center.x;
+                        n.pos[1] += center.y;
+                        if let Some(ref mut hi) = n.handle_in {
+                            hi[0] += center.x;
+                            hi[1] += center.y;
+                        }
+                        if let Some(ref mut ho) = n.handle_out {
+                            ho[0] += center.x;
+                            ho[1] += center.y;
+                        }
+                    }
+                    sp.nodes = first_sp.nodes;
+                }
+            }
+        }
+    }
+    let after: usize = vp.subpaths.iter().map(|s| s.nodes.len()).sum();
+    Some((before, after))
+}
+
+/// Reverses node order and swaps cubic handles on all subpaths (CorelDRAW Reverse Subpath).
+pub fn reverse_path_direction(obj: &mut VectorObject) -> bool {
+    let ShapeKind::Path(ref mut vp) = obj.shape else {
+        return false;
+    };
+    for sp in &mut vp.subpaths {
+        sp.nodes.reverse();
+        for n in &mut sp.nodes {
+            std::mem::swap(&mut n.handle_in, &mut n.handle_out);
+        }
+    }
+    true
+}
+
+/// Toggles open/closed state on all subpaths of a `ShapeKind::Path`.
+pub fn toggle_path_closed(obj: &mut VectorObject) -> bool {
+    let ShapeKind::Path(ref mut vp) = obj.shape else {
+        return false;
+    };
+    let all_closed = vp.subpaths.iter().all(|s| s.closed);
+    for sp in &mut vp.subpaths {
+        sp.closed = !all_closed;
+    }
+    true
+}
