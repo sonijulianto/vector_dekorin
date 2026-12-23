@@ -377,6 +377,26 @@ fn draw_tool_glyph(
             painter.rect_stroke(sh, 2.0, Stroke::new(1.1_f32, accent));
             painter.rect_filled(fg_box, 1.5, fg);
         }
+        ToolKind::Envelope => {
+            // A warped 4-node frame with movable envelope handles.
+            let frame = vec![p(0.14, 0.22), p(0.68, 0.08), p(0.90, 0.72), p(0.36, 0.90)];
+            painter.add(Shape::convex_polygon(
+                frame.clone(),
+                Color32::TRANSPARENT,
+                Stroke::new(1.5_f32, blue),
+            ));
+            let inner = vec![p(0.36, 0.38), p(0.62, 0.30), p(0.70, 0.62), p(0.46, 0.72)];
+            painter.add(Shape::convex_polygon(
+                inner,
+                Color32::TRANSPARENT,
+                Stroke::new(1.0_f32, accent),
+            ));
+            for q in frame {
+                let sq = Rect::from_center_size(q, Vec2::splat(5.0));
+                painter.rect_filled(sq, 0.0, Color32::WHITE);
+                painter.rect_stroke(sq, 0.0, Stroke::new(1.0_f32, Color32::BLACK));
+            }
+        }
         ToolKind::InteractiveFill => {
             let box_r = Rect::from_min_max(p(0.12, 0.12), p(0.88, 0.88));
             painter.rect_filled(

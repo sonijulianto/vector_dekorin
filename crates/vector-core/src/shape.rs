@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::color::Color;
+use crate::envelope::EnvelopeData;
 use crate::path::VectorPath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -900,6 +901,9 @@ pub struct VectorObject {
     pub contour: Option<ContourEffect>,
     #[serde(default)]
     pub block_shadow: Option<BlockShadow>,
+    /// Editable envelope (live grid) attached by the Envelope tool.
+    #[serde(default)]
+    pub envelope: Option<EnvelopeData>,
 }
 
 impl VectorObject {
@@ -917,6 +921,7 @@ impl VectorObject {
             powerclip_contents: Vec::new(),
             contour: None,
             block_shadow: None,
+            envelope: None,
         }
     }
 

@@ -96,7 +96,7 @@ const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
     &[ToolKind::Ellipse],
     &[ToolKind::Polygon, ToolKind::Spiral, ToolKind::CommonShape],
     &[ToolKind::Text, ToolKind::Table, ToolKind::Dimension, ToolKind::Connector],
-    &[ToolKind::Contour, ToolKind::DropShadow],
+    &[ToolKind::Contour, ToolKind::DropShadow, ToolKind::Envelope],
     &[
         ToolKind::InteractiveFill,
         ToolKind::Transparency,
@@ -104,6 +104,26 @@ const TOOLBOX_GROUPS: &[&[ToolKind]] = &[
     ],
     &[ToolKind::Eyedropper, ToolKind::AttributesEyedropper],
 ];
+
+const ENVELOPE_PRESET_OPTIONS: &[(&str, EnvelopePreset)] = &[
+    ("Arc Up", EnvelopePreset::ArcUp),
+    ("Arc Down", EnvelopePreset::ArcDown),
+    ("Wave", EnvelopePreset::Wave),
+    ("Bulge", EnvelopePreset::Bulge),
+    ("Pinch", EnvelopePreset::Pinch),
+    ("Perspective Top", EnvelopePreset::PerspectiveTop),
+    ("Perspective Bottom", EnvelopePreset::PerspectiveBottom),
+    ("Perspective Right", EnvelopePreset::PerspectiveRight),
+    ("Perspective Left", EnvelopePreset::PerspectiveLeft),
+];
+
+fn envelope_preset_label(preset: EnvelopePreset) -> &'static str {
+    ENVELOPE_PRESET_OPTIONS
+        .iter()
+        .find(|(_, p)| *p == preset)
+        .map(|(label, _)| *label)
+        .unwrap_or("Preset")
+}
 
 struct FindReplaceTextDialog {
     open: bool,
@@ -621,7 +641,8 @@ impl VectorDekorinApp {
         self.canvas.editing_text_id = None;
         self.canvas.drag = None;
         self.canvas.pen_draft = None;
-        self.canvas.selected_node = None;
+        self.canvas.selected_nodes.clear();
+        self.canvas.selected_envelope_node = None;
         self.canvas.selected_guideline_id = None;
         self.canvas.context_menu_pos = None;
         self.canvas.active_smart_guides.clear();
@@ -1366,9 +1387,9 @@ impl VectorDekorinApp {
 
         // 2. Delete selected node when in Shape Tool (F10)
         if self.active_tool == ToolKind::Shape && self.selected_ids.len() == 1 {
-            if let Some((si, ni)) = self.canvas.selected_node {
+            if !self.canvas.selected_nodes.is_empty() {
                 let id = self.selected_ids[0];
-                self.delete_selected_node(id, si, ni);
+                self.delete_selected_nodes(id);
                 return;
             }
         }
@@ -1509,10 +1530,31 @@ impl VectorDekorinApp {
             return;
         }
         let id = self.selected_ids[0];
+        let strength = self.transform_state.warp_strength_pct / 100.0;
+
+        // Prefer the live, editable envelope grid so the result can keep being
+        // node-edited with the Envelope tool (F-key flyout).
+        let prev = self.doc.clone();
+        let editable = self
+            .doc
+            .find_object_mut(id)
+            .map(|o| {
+                vector_core::ensure_envelope(o, &self.font_engine)
+                    && vector_core::apply_envelope_preset(o, preset, strength)
+            })
+            .unwrap_or(false);
+        if editable {
+            self.history.push_snapshot(label, prev);
+            self.selected_ids = vec![id];
+            self.status_message = format!("{} (editable envelope)", label);
+            return;
+        }
+
+        // Fallback for shapes the grid builder cannot represent (e.g. groups
+        // containing bitmaps): keep the previous destructive warp path.
         let Some(obj) = self.doc.find_object(id).cloned() else {
             return;
         };
-        let strength = self.transform_state.warp_strength_pct / 100.0;
         if let Some(warped) = apply_envelope_warp(&obj, &self.font_engine, preset, strength) {
             let wid = warped.id;
             let prev = self.doc.clone();
@@ -3066,57 +3108,333 @@ impl VectorDekorinApp {
             }
             if self.active_tool == ToolKind::Shape && self.selected_ids.len() == 1 {
                 let id = self.selected_ids[0];
-                let node_count = self.doc.find_object(id).and_then(|o| {
+                let path_stats = self.doc.find_object(id).and_then(|o| {
                     if let ShapeKind::Path(ref vp) = o.shape {
-                        Some(vp.subpaths.iter().map(|s| s.nodes.len()).sum::<usize>())
+                        Some((
+                            vp.subpaths.iter().map(|s| s.nodes.len()).sum::<usize>(),
+                            vp.subpaths.len(),
+                        ))
                     } else {
                         None
                     }
                 });
-                if let Some(nc) = node_count {
-                    ui.label(egui::RichText::new(format!("Curve ({} nodes):", nc)).strong());
-                    ui.add(
-                        egui::DragValue::new(&mut self.reduce_nodes_tol_mm)
-                            .speed(0.1)
-                            .range(0.05..=10.0)
-                            .prefix("Tol: ")
-                            .suffix(" mm"),
+                let Some((node_count, subpath_count)) = path_stats else {
+                    ui.label(
+                        "Shape Tool (F10): drag a shape handle, or use Convert to Curves (Ctrl+Q) to edit nodes.",
                     );
-                    if ui
-                        .button("Reduce Nodes")
-                        .on_hover_text("Simplify curve nodes for smoother cutting plotter paths")
-                        .clicked()
-                    {
-                        let prev = self.doc.clone();
-                        if let Some(obj) = self.doc.find_object_mut(id) {
-                            if let Some((b, a)) =
-                                vector_core::reduce_path_nodes(obj, self.reduce_nodes_tol_mm)
-                            {
-                                self.history.push_snapshot("Reduce Nodes", prev);
-                                self.status_message = format!("Reduced nodes: {} -> {}", b, a);
-                            }
+                    return;
+                };
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Curve: {} nodes / {} subpaths",
+                        node_count, subpath_count
+                    ))
+                    .strong(),
+                );
+                ui.add(
+                    egui::DragValue::new(&mut self.reduce_nodes_tol_mm)
+                        .speed(0.1)
+                        .range(0.05..=10.0)
+                        .prefix("Tol: ")
+                        .suffix(" mm"),
+                );
+                if ui
+                    .button("Reduce Nodes")
+                    .on_hover_text("Simplify curve nodes for smoother cutting plotter paths")
+                    .clicked()
+                {
+                    let prev = self.doc.clone();
+                    if let Some(obj) = self.doc.find_object_mut(id) {
+                        if let Some((b, a)) =
+                            vector_core::reduce_path_nodes(obj, self.reduce_nodes_tol_mm)
+                        {
+                            self.history.push_snapshot("Reduce Nodes", prev);
+                            self.status_message = format!("Reduced nodes: {} -> {}", b, a);
                         }
                     }
-                    if ui.button("Close/Open").clicked() {
-                        let prev = self.doc.clone();
-                        if let Some(obj) = self.doc.find_object_mut(id) {
-                            if vector_core::toggle_path_closed(obj) {
-                                self.history.push_snapshot("Toggle Curve Closed", prev);
-                                self.status_message = "Toggled curve open/closed".to_string();
-                            }
+                }
+                if ui.button("Close/Open").clicked() {
+                    let prev = self.doc.clone();
+                    if let Some(obj) = self.doc.find_object_mut(id) {
+                        if vector_core::toggle_path_closed(obj) {
+                            self.history.push_snapshot("Toggle Curve Closed", prev);
+                            self.status_message = "Toggled curve open/closed".to_string();
                         }
                     }
-                    if ui.button("Reverse").clicked() {
-                        let prev = self.doc.clone();
-                        if let Some(obj) = self.doc.find_object_mut(id) {
-                            if vector_core::reverse_path_direction(obj) {
-                                self.history.push_snapshot("Reverse Curve Direction", prev);
-                                self.status_message = "Reversed curve direction".to_string();
-                            }
+                }
+                if ui.button("Reverse").clicked() {
+                    let prev = self.doc.clone();
+                    if let Some(obj) = self.doc.find_object_mut(id) {
+                        if vector_core::reverse_path_direction(obj) {
+                            self.history.push_snapshot("Reverse Curve Direction", prev);
+                            self.status_message = "Reversed curve direction".to_string();
                         }
                     }
+                }
+                ui.separator();
+                if ui
+                    .button("Select All Nodes")
+                    .on_hover_text("Select every node on this curve for align / move operations")
+                    .clicked()
+                {
+                    self.select_all_nodes();
+                }
+                if self.canvas.selected_nodes.is_empty() {
+                    ui.label(
+                        egui::RichText::new(
+                            "Click a node to select. Shift+click adds/removes nodes. Double-click a segment to insert a node.",
+                        )
+                        .weak()
+                        .small(),
+                    );
                     return;
                 }
+
+                let sel = self.canvas.selected_nodes.clone();
+                ui.label(egui::RichText::new(format!("{} node(s):", sel.len())).strong());
+
+                // Node kind shared by the selection (None = mixed kinds).
+                let common_kind = {
+                    let mut kinds: Vec<NodeKind> = Vec::new();
+                    if let Some(obj) = self.doc.find_object(id) {
+                        if let ShapeKind::Path(ref vp) = obj.shape {
+                            for &(si, ni) in &sel {
+                                if let Some(n) = vp.subpaths.get(si).and_then(|s| s.nodes.get(ni)) {
+                                    kinds.push(n.kind);
+                                }
+                            }
+                        }
+                    }
+                    let first = kinds.first().copied();
+                    if kinds.iter().all(|k| Some(*k) == first) {
+                        first
+                    } else {
+                        None
+                    }
+                };
+                ui.label("Node:");
+                if ui
+                    .selectable_label(common_kind == Some(NodeKind::Cusp), "Cusp")
+                    .on_hover_text("Independent handles (sharp corner)")
+                    .clicked()
+                {
+                    self.set_selected_node_kind(NodeKind::Cusp);
+                }
+                if ui
+                    .selectable_label(common_kind == Some(NodeKind::Smooth), "Smooth")
+                    .on_hover_text("Collinear handles with independent lengths")
+                    .clicked()
+                {
+                    self.set_selected_node_kind(NodeKind::Smooth);
+                }
+                if ui
+                    .selectable_label(common_kind == Some(NodeKind::Symmetrical), "Symmetrical")
+                    .on_hover_text("Collinear handles with equal lengths")
+                    .clicked()
+                {
+                    self.set_selected_node_kind(NodeKind::Symmetrical);
+                }
+                ui.separator();
+
+                // Exact node position (world/page mm) for a single node.
+                if sel.len() == 1 {
+                    let (si, ni) = sel[0];
+                    let node_world = self.doc.find_object(id).and_then(|o| {
+                        if let ShapeKind::Path(ref vp) = o.shape {
+                            vp.subpaths
+                                .get(si)
+                                .and_then(|s| s.nodes.get(ni))
+                                .map(|n| {
+                                    let w = o.affine() * n.point();
+                                    (w.x, w.y)
+                                })
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((wx, wy)) = node_world {
+                        let mut nx = wx;
+                        let mut ny = wy;
+                        ui.label("X:");
+                        let rx = ui.add(egui::DragValue::new(&mut nx).speed(0.1).suffix(" mm"));
+                        ui.label("Y:");
+                        let ry = ui.add(egui::DragValue::new(&mut ny).speed(0.1).suffix(" mm"));
+                        if rx.changed() || ry.changed() {
+                            self.set_selected_node_world_position(id, nx, ny);
+                        }
+                    }
+                    ui.separator();
+                }
+
+                if ui
+                    .button("To Curve")
+                    .on_hover_text("Convert the segments touching the selected nodes to curves")
+                    .clicked()
+                {
+                    self.curve_selected_nodes();
+                }
+                if ui
+                    .button("To Line")
+                    .on_hover_text("Straighten the segments touching the selected nodes")
+                    .clicked()
+                {
+                    self.straighten_selected_nodes();
+                }
+                if sel.len() == 1 {
+                    if ui
+                        .button("Break")
+                        .on_hover_text("Break the curve at this node (closed -> open, or split in two)")
+                        .clicked()
+                    {
+                        self.break_selected_node();
+                        return;
+                    }
+                    let can_close = self
+                        .doc
+                        .find_object(id)
+                        .map(|o| {
+                            if let ShapeKind::Path(vp) = &o.shape {
+                                vp.subpaths
+                                    .get(sel[0].0)
+                                    .map(|s| !s.closed && s.nodes.len() >= 2)
+                                    .unwrap_or(false)
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if can_close
+                        && ui
+                            .button("Close Curve")
+                            .on_hover_text("Join the two open endpoints of this subpath")
+                            .clicked()
+                    {
+                        self.close_selected_subpath();
+                        return;
+                    }
+                }
+                if sel.len() == 2
+                    && ui
+                        .button("Join Nodes")
+                        .on_hover_text("Join two selected endpoints of different open subpaths")
+                        .clicked()
+                {
+                    self.join_selected_node_pair();
+                    return;
+                }
+                if sel.len() >= 2 {
+                    ui.menu_button("Align / Distribute", |ui| {
+                        for (label, mode) in [
+                            ("Align Left", vector_core::NodeAlign::Left),
+                            ("Align Center H", vector_core::NodeAlign::CenterHorizontal),
+                            ("Align Right", vector_core::NodeAlign::Right),
+                            ("Align Top", vector_core::NodeAlign::Top),
+                            ("Align Center V", vector_core::NodeAlign::CenterVertical),
+                            ("Align Bottom", vector_core::NodeAlign::Bottom),
+                        ] {
+                            if ui.button(label).clicked() {
+                                self.align_selected_nodes(mode);
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        if ui.button("Distribute Horizontally").clicked() {
+                            self.distribute_selected_nodes(true);
+                            ui.close_menu();
+                        }
+                        if ui.button("Distribute Vertically").clicked() {
+                            self.distribute_selected_nodes(false);
+                            ui.close_menu();
+                        }
+                    });
+                }
+                if ui.button("Delete Node").clicked() {
+                    self.delete_selected_nodes(id);
+                    return;
+                }
+                return;
+            }
+
+            if self.active_tool == ToolKind::Envelope {
+                ui.label(egui::RichText::new("Envelope Tool:").strong());
+                if self.selected_ids.len() != 1 {
+                    ui.label(
+                        egui::RichText::new(
+                            "Click an object on the canvas to create an editable 4 × 4 envelope, then drag its nodes.",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                    return;
+                }
+                let id = self.selected_ids[0];
+                let env_dims = self
+                    .doc
+                    .find_object(id)
+                    .and_then(|o| o.envelope.as_ref().map(|e| (e.rows, e.cols)));
+                let Some((rows, cols)) = env_dims else {
+                    if ui.button("Create Envelope").clicked() {
+                        self.create_envelope_for_selected();
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "or click the object on the canvas. The grid is live: every drag re-warps the original geometry.",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                    return;
+                };
+                ui.label(format!("Grid {} × {}", cols, rows));
+                if ui
+                    .button("Reset Envelope")
+                    .on_hover_text("Reset the grid to a regular rectangle (restores the un-warped geometry)")
+                    .clicked()
+                {
+                    self.reset_envelope_for_selected();
+                }
+                if ui
+                    .button("Remove Envelope")
+                    .on_hover_text("Keep the current warped shape but remove the editable grid")
+                    .clicked()
+                {
+                    self.remove_envelope_from_selected();
+                    return;
+                }
+                ui.separator();
+                ui.label("Preset:");
+                egui::ComboBox::from_id_salt("env_tool_preset_combo")
+                    .selected_text(envelope_preset_label(self.transform_state.warp_preset))
+                    .width(120.0)
+                    .show_ui(ui, |ui| {
+                        for &(label, preset) in ENVELOPE_PRESET_OPTIONS {
+                            ui.selectable_value(
+                                &mut self.transform_state.warp_preset,
+                                preset,
+                                label,
+                            );
+                        }
+                    });
+                ui.add(
+                    egui::Slider::new(&mut self.transform_state.warp_strength_pct, 10.0..=100.0)
+                        .suffix("%")
+                        .text("Strength"),
+                );
+                if ui.button("Apply Preset").clicked() {
+                    let strength = self.transform_state.warp_strength_pct / 100.0;
+                    self.apply_envelope_preset_for_selected(
+                        self.transform_state.warp_preset,
+                        strength,
+                    );
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Drag the gold 4 × 4 handles on canvas — the preset just fills the grid, so it stays editable.",
+                    )
+                    .weak()
+                    .small(),
+                );
+                return;
             }
 
             if self.active_tool == ToolKind::TwoPointLine {
@@ -3536,40 +3854,6 @@ impl VectorDekorinApp {
                     }
                 }
                 ui.label("Interactive Fill (G): Drag across an object to create a Fountain Fill.");
-                return;
-            }
-
-            // Shape Tool (F10) Property Bar
-            if self.active_tool == ToolKind::Shape && self.selected_ids.len() == 1 {
-                let id = self.selected_ids[0];
-                if let Some((si, ni)) = self.canvas.selected_node {
-                    if let Some(obj) = self.doc.find_object(id) {
-                        if let ShapeKind::Path(ref vp) = obj.shape {
-                            if let Some(node) = vp.subpaths.get(si).and_then(|s| s.nodes.get(ni)) {
-                                let kind = node.kind;
-                                ui.label("Node:");
-                                if ui.selectable_label(kind == NodeKind::Cusp, "Cusp").clicked() {
-                                    self.set_selected_node_kind(id, si, ni, NodeKind::Cusp);
-                                }
-                                if ui.selectable_label(kind == NodeKind::Smooth, "Smooth").clicked() {
-                                    self.set_selected_node_kind(id, si, ni, NodeKind::Smooth);
-                                }
-                                if ui
-                                    .selectable_label(kind == NodeKind::Symmetrical, "Symmetrical")
-                                    .clicked()
-                                {
-                                    self.set_selected_node_kind(id, si, ni, NodeKind::Symmetrical);
-                                }
-                                ui.separator();
-                                if ui.button("Delete Node").clicked() {
-                                    self.delete_selected_node(id, si, ni);
-                                }
-                                return;
-                            }
-                        }
-                    }
-                }
-                ui.label("Shape Tool (F10): Click a node to edit handles, or click Convert to Curves (Ctrl+Q).");
                 return;
             }
 
@@ -4125,35 +4409,272 @@ impl VectorDekorinApp {
         });
     }
 
-    fn set_selected_node_kind(&mut self, id: Uuid, si: usize, ni: usize, kind: NodeKind) {
+    /// Runs a node operation on the selected path object with undo support.
+    fn edit_selected_path(
+        &mut self,
+        label: &str,
+        op: impl FnOnce(&mut vector_core::VectorPath) -> bool,
+    ) -> bool {
+        let Some(&id) = self.selected_ids.first() else {
+            return false;
+        };
         let prev = self.doc.clone();
-        if let Some(obj) = self.doc.find_object_mut(id) {
-            if let ShapeKind::Path(ref mut vp) = obj.shape {
-                if let Some(n) = vp.subpaths.get_mut(si).and_then(|s| s.nodes.get_mut(ni)) {
-                    n.kind = kind;
-                    n.sync_opposite_handle(true);
-                }
-            }
+        let changed = self
+            .doc
+            .find_object_mut(id)
+            .map(|obj| match &mut obj.shape {
+                ShapeKind::Path(vp) => op(vp),
+                _ => false,
+            })
+            .unwrap_or(false);
+        if changed {
+            self.history.push_snapshot(label, prev);
         }
-        self.history.push_snapshot("Change Node Type", prev);
+        changed
     }
 
-    fn delete_selected_node(&mut self, id: Uuid, si: usize, ni: usize) {
+    fn set_selected_node_kind(&mut self, kind: NodeKind) {
+        let sel = self.canvas.selected_nodes.clone();
+        if sel.is_empty() {
+            return;
+        }
+        self.edit_selected_path("Change Node Type", |vp| {
+            vector_core::set_node_kind(vp, &sel, kind)
+        });
+    }
+
+    fn align_selected_nodes(&mut self, align: vector_core::NodeAlign) {
+        let sel = self.canvas.selected_nodes.clone();
+        self.edit_selected_path("Align Nodes", |vp| {
+            vector_core::align_nodes(vp, &sel, align)
+        });
+    }
+
+    fn distribute_selected_nodes(&mut self, horizontal: bool) {
+        let sel = self.canvas.selected_nodes.clone();
+        self.edit_selected_path("Distribute Nodes", |vp| {
+            vector_core::distribute_nodes(vp, &sel, horizontal)
+        });
+    }
+
+    fn straighten_selected_nodes(&mut self) {
+        let sel = self.canvas.selected_nodes.clone();
+        self.edit_selected_path("Straighten Segments", |vp| {
+            vector_core::straighten_segments_at_nodes(vp, &sel)
+        });
+    }
+
+    fn curve_selected_nodes(&mut self) {
+        let sel = self.canvas.selected_nodes.clone();
+        self.edit_selected_path("Curve Segments", |vp| {
+            vector_core::curve_segments_at_nodes(vp, &sel)
+        });
+    }
+
+    fn close_selected_subpath(&mut self) {
+        let Some(&(si, _)) = self.canvas.selected_nodes.first() else {
+            return;
+        };
+        if self.edit_selected_path("Close Curve", |vp| vector_core::close_subpath(vp, si)) {
+            self.status_message = "Closed curve at selected node".to_string();
+        }
+    }
+
+    fn break_selected_node(&mut self) {
+        let Some(&(si, ni)) = self.canvas.selected_nodes.first() else {
+            return;
+        };
+        if self.edit_selected_path("Break Curve at Node", |vp| {
+            vector_core::break_subpath_at_node(vp, si, ni)
+        }) {
+            self.canvas.selected_nodes.clear();
+            self.status_message = "Broke curve at node".to_string();
+        }
+    }
+
+    fn join_selected_node_pair(&mut self) {
+        let sel = self.canvas.selected_nodes.clone();
+        if self.edit_selected_path("Join Nodes", |vp| {
+            vector_core::join_selected_nodes(vp, &sel)
+        }) {
+            self.canvas.selected_nodes.clear();
+            self.status_message = "Joined endpoints".to_string();
+        }
+    }
+
+    fn delete_selected_nodes(&mut self, id: Uuid) {
+        let mut sel = self.canvas.selected_nodes.clone();
+        sel.sort_unstable();
+        sel.dedup();
+        if sel.is_empty() {
+            return;
+        }
         let prev = self.doc.clone();
         let mut deleted = false;
         if let Some(obj) = self.doc.find_object_mut(id) {
             if let ShapeKind::Path(ref mut vp) = obj.shape {
-                if let Some(sp) = vp.subpaths.get_mut(si) {
-                    if sp.nodes.len() > 2 && ni < sp.nodes.len() {
-                        sp.nodes.remove(ni);
-                        deleted = true;
+                // Remove highest index first so earlier removals do not shift it.
+                for &(si, ni) in sel.iter().rev() {
+                    if let Some(sp) = vp.subpaths.get_mut(si) {
+                        if sp.nodes.len() > 2 && ni < sp.nodes.len() {
+                            sp.nodes.remove(ni);
+                            deleted = true;
+                        }
                     }
                 }
             }
         }
         if deleted {
-            self.history.push_snapshot("Delete Node", prev);
-            self.canvas.selected_node = None;
+            self.history.push_snapshot("Delete Nodes", prev);
+            self.canvas.selected_nodes.clear();
+        }
+    }
+
+    fn select_all_nodes(&mut self) {
+        let id = self.selected_ids.first().copied();
+        if let Some(id) = id {
+            if let Some(obj) = self.doc.find_object(id) {
+                if let ShapeKind::Path(vp) = &obj.shape {
+                    let mut all = Vec::new();
+                    for (si, sp) in vp.subpaths.iter().enumerate() {
+                        for ni in 0..sp.nodes.len() {
+                            all.push((si, ni));
+                        }
+                    }
+                    self.canvas.selected_nodes = all;
+                }
+            }
+        }
+    }
+
+    fn set_selected_node_world_position(&mut self, id: Uuid, x: f64, y: f64) {
+        if self.canvas.selected_nodes.len() != 1 {
+            return;
+        }
+        let (si, ni) = self.canvas.selected_nodes[0];
+        let prev = self.doc.clone();
+        let mut changed = false;
+        if let Some(obj) = self.doc.find_object_mut(id) {
+            let local = obj.affine().inverse() * kurbo::Point::new(x, y);
+            if let ShapeKind::Path(vp) = &mut obj.shape {
+                if let Some(n) = vp
+                    .subpaths
+                    .get_mut(si)
+                    .and_then(|s| s.nodes.get_mut(ni))
+                {
+                    if (n.pos[0] - local.x).abs() > 1e-9
+                        || (n.pos[1] - local.y).abs() > 1e-9
+                    {
+                        n.pos = [local.x, local.y];
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.history.push_snapshot("Move Node", prev);
+        }
+    }
+
+    fn create_envelope_for_selected(&mut self) {
+        let Some(&id) = self.selected_ids.first() else {
+            self.status_message = "Select an object first to create an envelope".to_string();
+            return;
+        };
+        let prev = self.doc.clone();
+        let was_current = self
+            .doc
+            .find_object(id)
+            .map(|o| o.envelope.is_some() && vector_core::envelope_is_current(o))
+            .unwrap_or(false);
+        if was_current {
+            return;
+        }
+        let ok = self
+            .doc
+            .find_object_mut(id)
+            .map(|o| vector_core::ensure_envelope(o, &self.font_engine))
+            .unwrap_or(false);
+        if ok {
+            self.history.push_snapshot("Create Envelope", prev);
+            self.canvas.selected_envelope_node = None;
+            self.status_message =
+                "Envelope created — drag the 4 × 4 grid nodes to warp".to_string();
+        } else {
+            self.status_message =
+                "Envelope: select a vector object (bitmaps are not supported)".to_string();
+        }
+    }
+
+    fn reset_envelope_for_selected(&mut self) {
+        let Some(&id) = self.selected_ids.first() else {
+            return;
+        };
+        let current = self
+            .doc
+            .find_object(id)
+            .map(|o| o.envelope.is_some() && vector_core::envelope_is_current(o))
+            .unwrap_or(false);
+        if !current {
+            // The outline was edited with the Shape tool; rebuild the grid from
+            // that geometry first rather than resetting to an outdated outline.
+            self.create_envelope_for_selected();
+            return;
+        }
+        let prev = self.doc.clone();
+        let ok = self
+            .doc
+            .find_object_mut(id)
+            .map(vector_core::reset_envelope_grid)
+            .unwrap_or(false);
+        if ok {
+            self.history.push_snapshot("Reset Envelope", prev);
+            self.status_message = "Envelope grid reset".to_string();
+        }
+    }
+
+    fn remove_envelope_from_selected(&mut self) {
+        let Some(&id) = self.selected_ids.first() else {
+            return;
+        };
+        let prev = self.doc.clone();
+        let mut changed = false;
+        if let Some(obj) = self.doc.find_object_mut(id) {
+            if obj.envelope.take().is_some() {
+                changed = true;
+            }
+        }
+        if changed {
+            self.history.push_snapshot("Remove Envelope", prev);
+            self.canvas.selected_envelope_node = None;
+            self.status_message = "Envelope removed (current shape kept)".to_string();
+        }
+    }
+
+    fn apply_envelope_preset_for_selected(
+        &mut self,
+        preset: vector_core::effects::EnvelopePreset,
+        strength: f64,
+    ) {
+        let Some(&id) = self.selected_ids.first() else {
+            return;
+        };
+        let prev = self.doc.clone();
+        let ok = self
+            .doc
+            .find_object_mut(id)
+            .map(|o| {
+                vector_core::ensure_envelope(o, &self.font_engine)
+                    && vector_core::apply_envelope_preset(o, preset, strength)
+            })
+            .unwrap_or(false);
+        if ok {
+            self.history.push_snapshot("Envelope Preset", prev);
+            self.status_message = "Applied envelope preset to editable grid".to_string();
+        } else {
+            // ensure_envelope may have initialized a grid even if the preset
+            // could not be applied; roll that partial change back.
+            self.doc = prev;
         }
     }
 
@@ -5111,8 +5632,20 @@ impl VectorDekorinApp {
                     ("F8", "Text Tool (Artistic & Paragraph)"),
                     ("G", "Interactive Fill (Gradient) Tool"),
                     ("M", "Apply 4-Corner Mesh Fill to Selected"),
+                    ("Envelope (flyout)", "Interactive Envelope — drag the editable 4 × 4 grid nodes"),
                     ("X", "Eraser Tool"),
                     ("F12", "Outline Pen Dialog"),
+                ],
+            ),
+            (
+                "Node Editing (Shape Tool / F10)",
+                &[
+                    ("Shift+Click Node", "Add / remove a node from the selection"),
+                    ("Double-Click Segment", "Insert a node (exact De Casteljau split)"),
+                    ("Delete", "Delete selected node(s)"),
+                    ("Align / Distribute", "Align or evenly space selected nodes"),
+                    ("Break / Join / Close", "Split at a node, join two endpoints, or close the curve"),
+                    ("To Curve / To Line", "Convert the segments touching the selected nodes"),
                 ],
             ),
             (

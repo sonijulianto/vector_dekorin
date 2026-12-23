@@ -2,14 +2,15 @@ use egui::{Color32, ColorImage, Key, Pos2, Rect, Sense, Stroke, TextureHandle, T
 use kurbo::{Affine, Point, Shape};
 use uuid::Uuid;
 use vector_core::{
-    build_calligraphic_stroke_path, build_common_shape_object, build_common_shape_path,
-    build_parallel_dimension_object, build_spiral_object, build_spiral_path, build_table_object,
-    crop_active_page, erase_stroke_active_page, knife_cut_active_page, sculpt_object_with_brush,
-    simplify_freehand_to_path, smart_fill_at, virtual_segment_delete_at, Color, ColorStop,
-    CommonShapePreset, ContourDirection, Document, DropShadow, EllipseMode, FillStyle, FontEngine,
-    FountainFill, FountainKind, FountainTransparency, Guideline, GuidelineOrientation, History,
-    Node, NodeKind, ShapeKind, SpiralKind, StrokeStyle, SubPath, TextData, Unit, VectorObject,
-    VectorPath,
+    apply_envelope_to_object, build_calligraphic_stroke_path, build_common_shape_object,
+    build_common_shape_path, build_parallel_dimension_object, build_spiral_object,
+    build_spiral_path, build_table_object, crop_active_page, ensure_envelope,
+    erase_stroke_active_page, envelope_is_current, knife_cut_active_page,
+    sculpt_object_with_brush, simplify_freehand_to_path, smart_fill_at,
+    virtual_segment_delete_at, Color, ColorStop, CommonShapePreset, ContourDirection, Document,
+    DropShadow, EllipseMode, FillStyle, FontEngine, FountainFill, FountainKind,
+    FountainTransparency, Guideline, GuidelineOrientation, History, Node, NodeKind, ShapeKind,
+    SpiralKind, StrokeStyle, SubPath, TextData, Unit, VectorObject, VectorPath,
 };
 use vector_render::{HybridRenderer, VectorRenderer, ViewportTransform};
 
@@ -137,6 +138,12 @@ pub enum DragAction {
         initial_obj: VectorObject,
         snapshot_pushed: bool,
     },
+    EnvelopeNode {
+        id: Uuid,
+        node: usize,
+        initial_obj: VectorObject,
+        snapshot_pushed: bool,
+    },
     EditShapeParam {
         id: Uuid,
         param: ShapeParamHandle,
@@ -243,7 +250,10 @@ pub struct CanvasState {
     pub pick_mode: PickMode,
     pub cursor_world_mm: Point,
     pub pen_draft: Option<PenDraft>,
-    pub selected_node: Option<(usize, usize)>,
+    /// Multi-selected Shape-tool nodes as `(subpath, node)` pairs.
+    pub selected_nodes: Vec<(usize, usize)>,
+    /// Highlighted Envelope-tool grid node (index into `EnvelopeData::grid`).
+    pub selected_envelope_node: Option<usize>,
     pub selected_guideline_id: Option<Uuid>,
     pub selected_gradient_stop: Option<usize>,
     pub editing_text_id: Option<Uuid>,
@@ -292,7 +302,8 @@ impl Default for CanvasState {
             pick_mode: PickMode::Resize,
             cursor_world_mm: Point::ZERO,
             pen_draft: None,
-            selected_node: None,
+            selected_nodes: Vec::new(),
+            selected_envelope_node: None,
             selected_guideline_id: None,
             selected_gradient_stop: None,
             editing_text_id: None,
@@ -445,6 +456,43 @@ impl CanvasState {
         active_tool: &mut ToolKind,
         fonts: &FontEngine,
     ) {
+        if *active_tool != ToolKind::Shape {
+            self.selected_nodes.clear();
+        }
+        if *active_tool != ToolKind::Envelope {
+            self.selected_envelope_node = None;
+        }
+        // Drop node selections that no longer point into the current object
+        // (e.g. after Ctrl+A while the Shape tool is active).
+        if !self.selected_nodes.is_empty() {
+            let valid = selected_ids.len() == 1
+                && doc
+                    .find_object(selected_ids[0])
+                    .map(|o| match &o.shape {
+                        ShapeKind::Path(vp) => self.selected_nodes.iter().all(|&(si, ni)| {
+                            vp.subpaths
+                                .get(si)
+                                .and_then(|s| s.nodes.get(ni))
+                                .is_some()
+                        }),
+                        _ => false,
+                    })
+                    .unwrap_or(false);
+            if !valid {
+                self.selected_nodes.clear();
+            }
+        }
+        if let Some(idx) = self.selected_envelope_node {
+            let valid = selected_ids.len() == 1
+                && doc
+                    .find_object(selected_ids[0])
+                    .and_then(|o| o.envelope.as_ref())
+                    .map(|e| idx < e.grid.len())
+                    .unwrap_or(false);
+            if !valid {
+                self.selected_envelope_node = None;
+            }
+        }
         let full_rect = ui.available_rect_before_wrap();
         let ruler_size = 20.0_f32;
         let top_ruler_rect = Rect::from_min_max(
@@ -939,9 +987,21 @@ impl CanvasState {
                         local,
                         tol_mm,
                         response.double_clicked(),
+                        shift,
                         doc,
                         history,
                         selected_ids,
+                    );
+                }
+                ToolKind::Envelope => {
+                    self.handle_envelope_press(
+                        world_pt,
+                        local,
+                        tol_mm,
+                        doc,
+                        history,
+                        selected_ids,
+                        fonts,
                     );
                 }
                 ToolKind::Pick => {
@@ -1743,7 +1803,39 @@ impl CanvasState {
                         if let ShapeKind::Path(ref mut vp) = obj.shape {
                             match *target {
                                 NodeDragTarget::Anchor { subpath, node } => {
-                                    if let Some(n) = vp.subpaths.get_mut(subpath).and_then(|s| s.nodes.get_mut(node)) {
+                                    if self.selected_nodes.len() > 1 {
+                                        // Drag every selected node by the same delta,
+                                        // anchored at the node that started the drag.
+                                        if let ShapeKind::Path(ref init_vp) = initial_obj.shape {
+                                            if let Some(base) = init_vp
+                                                .subpaths
+                                                .get(subpath)
+                                                .and_then(|s| s.nodes.get(node))
+                                            {
+                                                let dx = local_pt.x - base.pos[0];
+                                                let dy = local_pt.y - base.pos[1];
+                                                for &(si, ni) in &self.selected_nodes {
+                                                    let src = init_vp
+                                                        .subpaths
+                                                        .get(si)
+                                                        .and_then(|s| s.nodes.get(ni))
+                                                        .map(|n| n.pos);
+                                                    if let (Some(src), Some(dst)) = (
+                                                        src,
+                                                        vp.subpaths
+                                                            .get_mut(si)
+                                                            .and_then(|s| s.nodes.get_mut(ni)),
+                                                    ) {
+                                                        dst.pos = [src[0] + dx, src[1] + dy];
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(n) = vp
+                                        .subpaths
+                                        .get_mut(subpath)
+                                        .and_then(|s| s.nodes.get_mut(node))
+                                    {
                                         n.pos = [local_pt.x, local_pt.y];
                                     }
                                 }
@@ -1758,6 +1850,30 @@ impl CanvasState {
                                     }
                                 }
                             }
+                        }
+                    }
+                }
+                Some(DragAction::EnvelopeNode {
+                    id,
+                    node,
+                    initial_obj,
+                    snapshot_pushed,
+                }) => {
+                    if !*snapshot_pushed {
+                        *snapshot_pushed = true;
+                        push_snap = Some(("Envelope Node", vec![initial_obj.clone()]));
+                    }
+                    if let Some(obj) = doc.find_object_mut(*id) {
+                        let local = obj.affine().inverse() * world_pt;
+                        let mut changed = false;
+                        if let Some(env) = obj.envelope.as_mut() {
+                            if *node < env.grid.len() {
+                                env.grid[*node] = [local.x, local.y];
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            apply_envelope_to_object(obj);
                         }
                     }
                 }
@@ -1821,6 +1937,7 @@ impl CanvasState {
         local_px: Vec2,
         tol_mm: f64,
         double_clicked: bool,
+        shift: bool,
         doc: &mut Document,
         history: &mut History,
         selected_ids: &mut Vec<Uuid>,
@@ -1833,7 +1950,7 @@ impl CanvasState {
                     for (si, sp) in vp.subpaths.iter().enumerate() {
                         for (ni, node) in sp.nodes.iter().enumerate() {
                             // Check handles first if this node is selected
-                            if !double_clicked && self.selected_node == Some((si, ni)) {
+                            if !double_clicked && self.selected_nodes.contains(&(si, ni)) {
                                 if let Some(h_in) = node.in_world() {
                                     let (sx, sy) = self.viewport.world_to_screen(aff * h_in);
                                     if ptr.distance(Pos2::new(sx, sy)) <= 8.0 {
@@ -1869,10 +1986,23 @@ impl CanvasState {
                                         }
                                     }
                                     history.push_snapshot("Delete Node", prev);
-                                    self.selected_node = None;
+                                    self.selected_nodes.clear();
                                     return;
                                 }
-                                self.selected_node = Some((si, ni));
+                                if shift {
+                                    if let Some(pos) =
+                                        self.selected_nodes.iter().position(|&x| x == (si, ni))
+                                    {
+                                        self.selected_nodes.remove(pos);
+                                    } else {
+                                        self.selected_nodes.push((si, ni));
+                                    }
+                                    return;
+                                }
+                                if !self.selected_nodes.contains(&(si, ni)) {
+                                    self.selected_nodes.clear();
+                                    self.selected_nodes.push((si, ni));
+                                }
                                 self.drag = Some(DragAction::EditNode {
                                     id: sel_id,
                                     target: NodeDragTarget::Anchor { subpath: si, node: ni },
@@ -1894,7 +2024,8 @@ impl CanvasState {
                                 target.shape = ShapeKind::Path(next_vp);
                             }
                             history.push_snapshot("Add Node", prev);
-                            self.selected_node = Some((si, ni));
+                            self.selected_nodes.clear();
+                            self.selected_nodes.push((si, ni));
                             return;
                         }
                     }
@@ -2010,9 +2141,90 @@ impl CanvasState {
 
         if let Some(hit_id) = doc.hit_test_top(world_pt, tol_mm) {
             *selected_ids = vec![hit_id];
-            self.selected_node = None;
+            self.selected_nodes.clear();
         } else {
-            self.selected_node = None;
+            self.selected_nodes.clear();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_envelope_press(
+        &mut self,
+        world_pt: Point,
+        local_px: Vec2,
+        tol_mm: f64,
+        doc: &mut Document,
+        history: &mut History,
+        selected_ids: &mut Vec<Uuid>,
+        fonts: &FontEngine,
+    ) {
+        let ptr = Pos2::new(local_px.x, local_px.y);
+
+        // 1. With an up-to-date envelope selected, check whether one of its
+        //    4 × 4 handles is under the pointer -> start a live grid drag.
+        if let Some(&sel_id) = selected_ids.first() {
+            if let Some(obj) = doc.find_object(sel_id).cloned() {
+                if obj.envelope.is_some() && envelope_is_current(&obj) {
+                    if let Some(env) = &obj.envelope {
+                        let aff = obj.affine();
+                        let mut hit_idx = None;
+                        for (i, g) in env.grid.iter().enumerate() {
+                            let p =
+                                self.viewport.world_to_screen(aff * Point::new(g[0], g[1]));
+                            if ptr.distance(Pos2::new(p.0, p.1)) <= 10.0 {
+                                hit_idx = Some(i);
+                                break;
+                            }
+                        }
+                        if let Some(i) = hit_idx {
+                            self.selected_envelope_node = Some(i);
+                            self.drag = Some(DragAction::EnvelopeNode {
+                                id: sel_id,
+                                node: i,
+                                initial_obj: obj.clone(),
+                                snapshot_pushed: false,
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Otherwise pick the object under the pointer; create an envelope
+        //    the first time, or refresh a stale one after curve node edits.
+        let Some(id) = doc.hit_test_top(world_pt, tol_mm) else {
+            selected_ids.clear();
+            self.selected_envelope_node = None;
+            return;
+        };
+        let (had_envelope, was_current) = doc
+            .find_object(id)
+            .map(|o| {
+                (
+                    o.envelope.is_some(),
+                    o.envelope.is_some() && envelope_is_current(o),
+                )
+            })
+            .unwrap_or((false, false));
+        *selected_ids = vec![id];
+        self.selected_envelope_node = None;
+        if !was_current {
+            let prev = doc.clone();
+            let ok = doc
+                .find_object_mut(id)
+                .map(|o| ensure_envelope(o, fonts))
+                .unwrap_or(false);
+            if ok {
+                history.push_snapshot(
+                    if had_envelope {
+                        "Refresh Envelope"
+                    } else {
+                        "Create Envelope"
+                    },
+                    prev,
+                );
+            }
         }
     }
 
@@ -3206,7 +3418,7 @@ impl CanvasState {
                             for (si, sp) in vp.subpaths.iter().enumerate() {
                                 for (ni, node) in sp.nodes.iter().enumerate() {
                                     let p = to_pos(aff * node.point());
-                                    let is_sel = self.selected_node == Some((si, ni));
+                                    let is_sel = self.selected_nodes.contains(&(si, ni));
                                     if is_sel {
                                         if let Some(hin) = node.in_world() {
                                             let hp = to_pos(aff * hin);
@@ -3309,6 +3521,58 @@ impl CanvasState {
                             return;
                         }
                         _ => {}
+                    }
+                }
+            }
+        }
+
+        // Interactive Envelope Tool: 4 × 4 control lattice + draggable handles.
+        if active_tool == ToolKind::Envelope {
+            if let Some(&id) = selected_ids.first() {
+                if let Some(obj) = doc.find_object(id) {
+                    if let Some(env) = obj.envelope.as_ref() {
+                        let cols = env.cols.max(2);
+                        let rows = env.rows.max(2);
+                        if env.grid.len() >= rows * cols {
+                            let aff = obj.affine();
+                            let pt_at = |r: usize, c: usize| -> Pos2 {
+                                let g = env.grid[r * cols + c];
+                                to_pos(aff * Point::new(g[0], g[1]))
+                            };
+                            let grid_stroke = Stroke::new(1.4_f32, Color32::from_rgb(255, 179, 71));
+                            for r in 0..rows {
+                                let pts: Vec<Pos2> = (0..cols).map(|c| pt_at(r, c)).collect();
+                                painter.add(egui::Shape::line(pts, grid_stroke));
+                            }
+                            for c in 0..cols {
+                                let pts: Vec<Pos2> = (0..rows).map(|r| pt_at(r, c)).collect();
+                                painter.add(egui::Shape::line(pts, grid_stroke));
+                            }
+                            for r in 0..rows {
+                                for c in 0..cols {
+                                    let idx = r * cols + c;
+                                    let p = pt_at(r, c);
+                                    let is_sel = self.selected_envelope_node == Some(idx);
+                                    let corner = (r == 0 || r == rows - 1)
+                                        && (c == 0 || c == cols - 1);
+                                    let size = if corner { 11.0 } else { 9.0 };
+                                    let h = Rect::from_center_size(p, Vec2::splat(size));
+                                    let fill = if is_sel {
+                                        Color32::from_rgb(76, 175, 80)
+                                    } else if corner {
+                                        Color32::WHITE
+                                    } else {
+                                        Color32::from_rgb(255, 248, 225)
+                                    };
+                                    painter.rect_filled(h, 1.0, fill);
+                                    painter.rect_stroke(
+                                        h,
+                                        1.0,
+                                        Stroke::new(1.2_f32, Color32::from_rgb(230, 120, 0)),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3904,4 +4168,180 @@ fn compute_multi_resize_transform(
         _ => (initial_bounds.y0 + initial_bounds.y1) / 2.0,
     };
     (sx, sy, ax, ay)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vector_core::{FontEngine, History};
+
+    #[test]
+    fn envelope_tool_press_creates_and_grabs_handles() {
+        let mut canvas = CanvasState {
+            renderer: HybridRenderer::Cpu(vector_render::TinySkiaRenderer::default()),
+            ..Default::default()
+        };
+        canvas.viewport.width_px = 800;
+        canvas.viewport.height_px = 600;
+
+        let fonts = FontEngine::default();
+        let mut doc = Document::default();
+        let mut obj = VectorObject::new("R", ShapeKind::rect(40.0, 20.0), 100.0, 100.0);
+        obj.style.fill = Some(FillStyle::Solid(Color::BLUE));
+        let id = obj.id;
+        doc.active_layer_mut().objects.push(obj);
+        let mut history = History::default();
+        let mut selected_ids: Vec<Uuid> = Vec::new();
+
+        // Click the object with the Envelope tool -> create a live envelope.
+        let (sx, sy) = canvas.viewport.world_to_screen(Point::new(100.0, 100.0));
+        canvas.handle_envelope_press(
+            Point::new(100.0, 100.0),
+            Vec2::new(sx, sy),
+            1.0,
+            &mut doc,
+            &mut history,
+            &mut selected_ids,
+            &fonts,
+        );
+        assert_eq!(selected_ids, vec![id]);
+        let obj = doc.find_object(id).unwrap();
+        let env = obj.envelope.as_ref().expect("envelope should be created");
+        assert_eq!(
+            env.grid.len(),
+            vector_core::ENVELOPE_ROWS * vector_core::ENVELOPE_COLS
+        );
+        assert!(vector_core::envelope_is_current(obj));
+        assert!(history.can_undo());
+
+        // Click an interior grid handle -> drag starts for that grid node.
+        let g = env.grid[5];
+        let world = obj.affine() * Point::new(g[0], g[1]);
+        let (hx, hy) = canvas.viewport.world_to_screen(world);
+        canvas.handle_envelope_press(
+            world,
+            Vec2::new(hx, hy),
+            1.0,
+            &mut doc,
+            &mut history,
+            &mut selected_ids,
+            &fonts,
+        );
+        assert!(matches!(
+            canvas.drag,
+            Some(DragAction::EnvelopeNode { node: 5, .. })
+        ));
+        assert_eq!(canvas.selected_envelope_node, Some(5));
+    }
+
+    #[test]
+    fn envelope_tool_refreshes_stale_envelope_after_node_edit() {
+        let fonts = FontEngine::default();
+        let mut canvas = CanvasState {
+            renderer: HybridRenderer::Cpu(vector_render::TinySkiaRenderer::default()),
+            ..Default::default()
+        };
+        let mut doc = Document::default();
+        let mut obj = VectorObject::new("R", ShapeKind::rect(40.0, 20.0), 100.0, 100.0);
+        obj.style.fill = Some(FillStyle::Solid(Color::BLUE));
+        let id = obj.id;
+        doc.active_layer_mut().objects.push(obj);
+        let mut history = History::default();
+        let mut selected_ids = vec![id];
+
+        // Create the envelope, as the property-bar action does.
+        assert!(vector_core::ensure_envelope(
+            doc.find_object_mut(id).unwrap(),
+            &fonts
+        ));
+        let (sx, sy) = canvas.viewport.world_to_screen(Point::new(100.0, 100.0));
+        canvas.handle_envelope_press(
+            Point::new(100.0, 100.0),
+            Vec2::new(sx, sy),
+            1.0,
+            &mut doc,
+            &mut history,
+            &mut selected_ids,
+            &fonts,
+        );
+        assert!(vector_core::envelope_is_current(
+            doc.find_object(id).unwrap()
+        ));
+
+        // Simulate a manual node edit: the live envelope is now stale...
+        if let ShapeKind::Path(vp) = &mut doc.find_object_mut(id).unwrap().shape {
+            vp.subpaths[0].nodes[0].pos[0] += 3.0;
+        }
+        assert!(!vector_core::envelope_is_current(
+            doc.find_object(id).unwrap()
+        ));
+        // ... and clicking the object with the Envelope tool rebuilds it.
+        canvas.handle_envelope_press(
+            Point::new(100.0, 100.0),
+            Vec2::new(sx, sy),
+            1.0,
+            &mut doc,
+            &mut history,
+            &mut selected_ids,
+            &fonts,
+        );
+        assert!(vector_core::envelope_is_current(
+            doc.find_object(id).unwrap()
+        ));
+    }
+
+    #[test]
+    fn shape_tool_shift_click_adds_nodes_to_selection() {
+        let mut canvas = CanvasState {
+            renderer: HybridRenderer::Cpu(vector_render::TinySkiaRenderer::default()),
+            ..Default::default()
+        };
+        let mut doc = Document::default();
+        let mut obj = VectorObject::new("R", ShapeKind::rect(40.0, 20.0), 100.0, 100.0);
+        assert!(obj.convert_to_curves());
+        let id = obj.id;
+        doc.active_layer_mut().objects.push(obj);
+        let mut history = History::default();
+        let mut selected_ids = vec![id];
+
+        let (p0, p2) = {
+            let o = doc.find_object(id).unwrap();
+            let ShapeKind::Path(ref vp) = o.shape else {
+                panic!("expected path");
+            };
+            assert!(vp.subpaths[0].nodes.len() >= 3);
+            (
+                o.affine() * vp.subpaths[0].nodes[0].point(),
+                o.affine() * vp.subpaths[0].nodes[2].point(),
+            )
+        };
+        let (sx0, sy0) = canvas.viewport.world_to_screen(p0);
+        canvas.handle_shape_tool_press(
+            p0,
+            Vec2::new(sx0, sy0),
+            1.0,
+            false,
+            false,
+            &mut doc,
+            &mut history,
+            &mut selected_ids,
+        );
+        assert_eq!(canvas.selected_nodes, vec![(0, 0)]);
+        assert!(matches!(canvas.drag, Some(DragAction::EditNode { .. })));
+        canvas.drag = None;
+
+        let (sx2, sy2) = canvas.viewport.world_to_screen(p2);
+        canvas.handle_shape_tool_press(
+            p2,
+            Vec2::new(sx2, sy2),
+            1.0,
+            false,
+            true,
+            &mut doc,
+            &mut history,
+            &mut selected_ids,
+        );
+        assert_eq!(canvas.selected_nodes, vec![(0, 0), (0, 2)]);
+        assert!(canvas.drag.is_none());
+    }
 }

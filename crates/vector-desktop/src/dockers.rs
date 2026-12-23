@@ -4,9 +4,9 @@ use egui_dock::TabViewer;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 use vector_core::{
-    align_objects, apply_bitmap_effect, apply_envelope_warp, apply_transform_repeat,
+    align_objects, apply_bitmap_effect, apply_envelope_preset, apply_transform_repeat,
     break_block_shadow_apart, break_contour_apart, collect_document_colors, distribute_objects,
-    extract_powerclip, shift_document_color_harmony, trace_bitmap_object, AlignMode,
+    ensure_envelope, extract_powerclip, shift_document_color_harmony, trace_bitmap_object, AlignMode,
     ArrowheadStyle, BitmapAdjustOp, BlockShadow, Color, ContourCorner, ContourDirection,
     ContourEffect, CornerStyle, DistributeMode, Document, DropShadow, EllipseMode, EnvelopePreset,
     FillStyle, FontEngine, FountainFill, FountainKind, FountainTransparency, History, Layer,
@@ -2127,25 +2127,30 @@ impl<'a> DockerContext<'a> {
                             .suffix("%"),
                     );
                 });
-                if ui.button("Apply Envelope / Perspective").clicked() {
+                if ui
+                    .button("Apply Envelope / Perspective (editable)")
+                    .on_hover_text(
+                        "Creates a live 4 × 4 envelope grid. Keep dragging its nodes with the Envelope tool.",
+                    )
+                    .clicked()
+                {
                     let strength = self.transform_state.warp_strength_pct / 100.0;
-                    if let Some(warped) =
-                        apply_envelope_warp(&obj, self.fonts, self.transform_state.warp_preset, strength)
-                    {
-                        let wid = warped.id;
-                        let prev = self.doc.clone();
-                        let mut replaced = false;
-                        for layer in &mut self.doc.active_page_mut().layers {
-                            if let Some(pos) = layer.objects.iter().position(|o| o.id == id) {
-                                layer.objects[pos] = warped.clone();
-                                replaced = true;
-                                break;
-                            }
-                        }
-                        if replaced {
-                            self.history.push_snapshot("Envelope / Perspective Warp", prev);
-                            *self.selected_ids = vec![wid];
-                        }
+                    let prev = self.doc.clone();
+                    let ok = self
+                        .doc
+                        .find_object_mut(id)
+                        .map(|target| {
+                            ensure_envelope(target, self.fonts)
+                                && apply_envelope_preset(
+                                    target,
+                                    self.transform_state.warp_preset,
+                                    strength,
+                                )
+                        })
+                        .unwrap_or(false);
+                    if ok {
+                        self.history.push_snapshot("Envelope / Perspective Warp", prev);
+                        *self.selected_ids = vec![id];
                     }
                 }
             }

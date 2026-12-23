@@ -4,7 +4,9 @@ pub mod color;
 pub mod command;
 pub mod document;
 pub mod effects;
+pub mod envelope;
 pub mod io;
+pub mod node_edit;
 pub mod path;
 pub mod print;
 pub mod shape;
@@ -24,6 +26,11 @@ pub use barcode::{generate_barcode_object, generate_qr_code_object};
 pub use color::{cmyk_palette, default_palette, parse_gpl_palette, Color};
 pub use command::History;
 pub use document::{Document, Guideline, GuidelineOrientation, Layer, Page, SnapSettings, Unit};
+pub use envelope::{
+    apply_envelope_preset, apply_envelope_to_object, ensure_envelope, envelope_bounds,
+    envelope_is_current, map_envelope_point, reset_envelope_grid, uniform_grid, EnvelopeData,
+    ENVELOPE_COLS, ENVELOPE_ROWS,
+};
 pub use effects::{
     apply_envelope_warp, attach_text_to_path, break_block_shadow_apart, break_contour_apart,
     build_block_shadow_object, build_calligraphic_stroke_path, build_common_shape_object,
@@ -37,6 +44,11 @@ pub use io::{
     apply_bitmap_effect, export_dxf, export_pdf, export_pdf_with_options, export_svg,
     import_bitmap, import_cdr, import_dxf, import_svg, trace_bitmap_object, BitmapAdjustOp,
     TraceMode,
+};
+pub use node_edit::{
+    align_nodes, break_subpath_at_node, close_subpath, curve_segments_at_nodes,
+    distribute_nodes, join_selected_nodes, set_node_kind, straighten_segments_at_nodes,
+    NodeAlign,
 };
 pub use path::{Node, NodeKind, SubPath, VectorPath};
 pub use print::{

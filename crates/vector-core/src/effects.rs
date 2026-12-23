@@ -661,7 +661,12 @@ pub enum EnvelopePreset {
     PerspectiveLeft,
 }
 
-fn warp_point(pt: Point, bounds: kurbo::Rect, preset: EnvelopePreset, strength: f64) -> Point {
+pub(crate) fn warp_point(
+    pt: Point,
+    bounds: kurbo::Rect,
+    preset: EnvelopePreset,
+    strength: f64,
+) -> Point {
     let w = bounds.width().max(1.0);
     let h = bounds.height().max(1.0);
     let cx = (bounds.x0 + bounds.x1) * 0.5;
