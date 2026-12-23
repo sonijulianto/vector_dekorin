@@ -1408,3 +1408,128 @@ pub fn create_symmetry_group(obj: &VectorObject, mode: SymmetryMode, gap_mm: f64
     group.style.stroke = None;
     group
 }
+
+// ============================================================================
+// Imposition / Auto N-Up Step-and-Repeat Print Sheet (Stickers & Business Cards)
+// ============================================================================
+
+/// Packs as many copies of the selected objects (or entire active page artwork) as possible
+/// onto a target print sheet (e.g. A3+ 329x483 mm) with configurable `gutter_mm`, `margin_mm`,
+/// and optional cut/trim lines. Returns `(sheet_doc, cols, rows, total_copies)`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_imposition_sheet(
+    source_doc: &Document,
+    sheet_w_mm: f64,
+    sheet_h_mm: f64,
+    gutter_mm: f64,
+    margin_mm: f64,
+    add_cut_marks: bool,
+    selected_ids: &[Uuid],
+    fonts: &FontEngine,
+) -> Option<(Document, usize, usize, usize)> {
+    let items: Vec<VectorObject> = source_doc
+        .all_objects_iter()
+        .filter(|o| o.visible && (selected_ids.is_empty() || selected_ids.contains(&o.id)))
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+
+    let mut union = fonts.object_world_bounds(&items[0]);
+    for o in &items[1..] {
+        union = union.union(fonts.object_world_bounds(o));
+    }
+    let item_w = union.width().max(1.0);
+    let item_h = union.height().max(1.0);
+    let gap = gutter_mm.max(0.0);
+    let margin = margin_mm.max(0.0);
+    let usable_w = (sheet_w_mm - margin * 2.0).max(item_w);
+    let usable_h = (sheet_h_mm - margin * 2.0).max(item_h);
+
+    let cols = (((usable_w + gap) / (item_w + gap)).floor() as usize).max(1);
+    let rows = (((usable_h + gap) / (item_h + gap)).floor() as usize).max(1);
+
+    let grid_w = cols as f64 * item_w + (cols.saturating_sub(1)) as f64 * gap;
+    let grid_h = rows as f64 * item_h + (rows.saturating_sub(1)) as f64 * gap;
+    let start_x = (sheet_w_mm - grid_w) * 0.5;
+    let start_y = (sheet_h_mm - grid_h) * 0.5;
+
+    let mut out = Document::new_with_size(
+        format!("{} (N-Up {}x{})", source_doc.name, cols, rows),
+        sheet_w_mm,
+        sheet_h_mm,
+    );
+    out.active_page_mut().layers[0].name = "Imposition Artwork".to_string();
+
+    for r in 0..rows {
+        for c in 0..cols {
+            let dx = start_x + c as f64 * (item_w + gap) - union.x0;
+            let dy = start_y + r as f64 * (item_h + gap) - union.y0;
+            for src in &items {
+                let mut cloned = src.clone();
+                cloned.id = Uuid::new_v4();
+                cloned.translate(dx, dy);
+                out.active_page_mut().layers[0].objects.push(cloned);
+            }
+        }
+    }
+
+    if add_cut_marks {
+        let mut marks_layer = crate::document::Layer::new("Cut Marks");
+        let stroke = crate::shape::StrokeStyle::solid(crate::color::Color::rgb(0, 0, 0), 0.15);
+        let mark_len = 3.5;
+        let offset = 1.5;
+        for c in 0..cols {
+            let x0 = start_x + c as f64 * (item_w + gap);
+            let x1 = x0 + item_w;
+            for x in [x0, x1] {
+                for (y0, y1) in [
+                    (start_y - offset - mark_len, start_y - offset),
+                    (start_y + grid_h + offset, start_y + grid_h + offset + mark_len),
+                ] {
+                    let vp = crate::path::VectorPath {
+                        subpaths: vec![crate::path::SubPath {
+                            nodes: vec![
+                                crate::path::Node::corner(0.0, y0 - (y0 + y1) * 0.5),
+                                crate::path::Node::corner(0.0, y1 - (y0 + y1) * 0.5),
+                            ],
+                            closed: false,
+                        }],
+                    };
+                    let mut m = VectorObject::new("Cut V", ShapeKind::Path(vp), x, (y0 + y1) * 0.5);
+                    m.style.fill = None;
+                    m.style.stroke = Some(stroke.clone());
+                    marks_layer.objects.push(m);
+                }
+            }
+        }
+        for r in 0..rows {
+            let y0 = start_y + r as f64 * (item_h + gap);
+            let y1 = y0 + item_h;
+            for y in [y0, y1] {
+                for (x0, x1) in [
+                    (start_x - offset - mark_len, start_x - offset),
+                    (start_x + grid_w + offset, start_x + grid_w + offset + mark_len),
+                ] {
+                    let vp = crate::path::VectorPath {
+                        subpaths: vec![crate::path::SubPath {
+                            nodes: vec![
+                                crate::path::Node::corner(x0 - (x0 + x1) * 0.5, 0.0),
+                                crate::path::Node::corner(x1 - (x0 + x1) * 0.5, 0.0),
+                            ],
+                            closed: false,
+                        }],
+                    };
+                    let mut m = VectorObject::new("Cut H", ShapeKind::Path(vp), (x0 + x1) * 0.5, y);
+                    m.style.fill = None;
+                    m.style.stroke = Some(stroke.clone());
+                    marks_layer.objects.push(m);
+                }
+            }
+        }
+        out.active_page_mut().layers.push(marks_layer);
+    }
+
+    Some((out, cols, rows, cols * rows))
+}

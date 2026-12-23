@@ -15,12 +15,12 @@ pub mod text;
 
 pub use arrange::{
     align_objects, analyze_document_preflight, apply_print_merge_to_document,
-    apply_transform_repeat, build_selected_only_document, collect_document_colors,
-    create_symmetry_group, distribute_objects, extract_powerclip, group_objects, hsl_to_rgb,
-    mirror_objects, parse_csv_merge, powerclip_inside, reorder_object, replace_document_color,
-    replace_document_text, rgb_to_hsl, shift_document_color_harmony, ungroup_object, AlignMode,
-    CsvMergeData, DistributeMode, DocumentPreflightReport, OrderOp, SymmetryMode,
-    TransformRepeatOp,
+    apply_transform_repeat, build_imposition_sheet, build_selected_only_document,
+    collect_document_colors, create_symmetry_group, distribute_objects, extract_powerclip,
+    group_objects, hsl_to_rgb, mirror_objects, parse_csv_merge, powerclip_inside, reorder_object,
+    replace_document_color, replace_document_text, rgb_to_hsl, shift_document_color_harmony,
+    ungroup_object, AlignMode, CsvMergeData, DistributeMode, DocumentPreflightReport, OrderOp,
+    SymmetryMode, TransformRepeatOp,
 };
 pub use barcode::{generate_barcode_object, generate_qr_code_object};
 pub use color::{cmyk_palette, default_palette, parse_gpl_palette, Color};
@@ -35,13 +35,13 @@ pub use effects::{
     apply_envelope_warp, attach_text_to_path, break_block_shadow_apart, break_contour_apart,
     build_block_shadow_object, build_calligraphic_stroke_path, build_common_shape_object,
     build_common_shape_path, build_live_contour_objects, build_parallel_dimension_object,
-    build_spiral_object, build_spiral_path, build_table_object, create_blend, create_contour,
-    detach_text_from_path, fit_text_to_path, reduce_path_nodes, reverse_path_direction,
-    sculpt_object_with_brush, simplify_freehand_to_path, toggle_path_closed, CommonShapePreset,
-    EnvelopePreset, SpiralKind,
+    build_spiral_object, build_spiral_path, build_table_object, convert_outline_to_object,
+    create_blend, create_contour, detach_text_from_path, fit_text_to_path, join_open_curves,
+    reduce_path_nodes, reverse_path_direction, sculpt_object_with_brush, simplify_freehand_to_path,
+    toggle_path_closed, CommonShapePreset, EnvelopePreset, SpiralKind,
 };
 pub use io::{
-    apply_bitmap_effect, export_dxf, export_pdf, export_pdf_with_options, export_svg,
+    apply_bitmap_effect, export_dxf, export_eps, export_pdf, export_pdf_with_options, export_svg,
     import_bitmap, import_cdr, import_dxf, import_svg, trace_bitmap_object, BitmapAdjustOp,
     TraceMode,
 };
@@ -925,5 +925,77 @@ mod tests {
         assert_eq!(pal.len(), 2);
         assert_eq!(pal[0].0, "Brand Red");
         assert_eq!(pal[0].1, Color::rgb(255, 0, 0));
+    }
+
+    #[test]
+    fn eps_outline_to_obj_join_curves_imposition_and_bitmap_fx_work() {
+        let fonts = FontEngine::default();
+        let mut doc = Document::new_with_size("Card", 90.0, 55.0);
+        let mut card = VectorObject::new("Card BG", ShapeKind::rect(86.0, 51.0), 45.0, 27.5);
+        card.style.stroke = Some(StrokeStyle::solid(Color::BLACK, 2.0));
+        doc.active_layer_mut().objects.push(card.clone());
+
+        // 1. EPS export
+        let eps = export_eps(&doc, &fonts);
+        assert!(eps.contains("%!PS-Adobe-3.0 EPSF-3.0"));
+        assert!(eps.contains("%%EOF"));
+
+        // 2. Convert Outline to Object
+        let out_obj = convert_outline_to_object(&card, &fonts).expect("outline to object");
+        assert!(out_obj.style.fill.is_some());
+        assert!(out_obj.style.stroke.is_none());
+
+        // 3. Join open curves
+        let l1 = VectorObject::new(
+            "L1",
+            ShapeKind::Path(VectorPath {
+                subpaths: vec![SubPath {
+                    nodes: vec![Node::corner(0.0, 0.0), Node::corner(20.0, 0.0)],
+                    closed: false,
+                }],
+            }),
+            10.0,
+            10.0,
+        );
+        let l2 = VectorObject::new(
+            "L2",
+            ShapeKind::Path(VectorPath {
+                subpaths: vec![SubPath {
+                    nodes: vec![Node::corner(20.0, 0.0), Node::corner(20.0, 15.0)],
+                    closed: false,
+                }],
+            }),
+            10.0,
+            10.0,
+        );
+        let joined = join_open_curves(&[l1, l2], 1.0).expect("join");
+        if let ShapeKind::Path(ref vp) = joined.shape {
+            assert_eq!(vp.subpaths[0].nodes.len(), 3);
+        }
+
+        // 4. Imposition sheet (A3+ 329x483mm)
+        let (_sheet, cols, rows, total) =
+            build_imposition_sheet(&doc, 329.0, 483.0, 3.0, 5.0, true, &[], &fonts)
+                .expect("imposition");
+        assert!(cols >= 3 && rows >= 8 && total == cols * rows);
+
+        // 5. Extra Bitmap effects (Posterize, Duotone, Vignette)
+        let mut bd = BitmapData {
+            width_px: 4,
+            height_px: 4,
+            width_mm: 20.0,
+            height_mm: 20.0,
+            rgba: vec![128, 128, 128, 255].repeat(16),
+        };
+        apply_bitmap_effect(&mut bd, BitmapAdjustOp::Posterize { levels: 3 });
+        apply_bitmap_effect(
+            &mut bd,
+            BitmapAdjustOp::Duotone {
+                dark: Color::rgb(10, 20, 60),
+                light: Color::rgb(255, 220, 120),
+            },
+        );
+        apply_bitmap_effect(&mut bd, BitmapAdjustOp::Vignette { strength: 0.5 });
+        assert_eq!(bd.rgba.len(), 64);
     }
 }

@@ -39,6 +39,16 @@ pub enum BitmapAdjustOp {
     Blur {
         radius: usize,
     },
+    Posterize {
+        levels: u8,
+    },
+    Duotone {
+        dark: Color,
+        light: Color,
+    },
+    Vignette {
+        strength: f32,
+    },
 }
 
 /// Applies CorelDRAW-style color adjustments or filters directly to a `BitmapData` RGBA buffer.
@@ -141,6 +151,46 @@ pub fn apply_bitmap_effect(bd: &mut BitmapData, op: BitmapAdjustOp) {
                         bd.rgba[o + 1] = (sg / cnt) as u8;
                         bd.rgba[o + 2] = (sb / cnt) as u8;
                         bd.rgba[o + 3] = (sa / cnt) as u8;
+                    }
+                }
+            }
+        }
+        BitmapAdjustOp::Posterize { levels } => {
+            let lv = (levels.clamp(2, 16) - 1) as f32;
+            for px in bd.rgba.chunks_exact_mut(4) {
+                for ch in px.iter_mut().take(3) {
+                    let q = ((*ch as f32 / 255.0) * lv).round() / lv;
+                    *ch = clamp_u8(q * 255.0);
+                }
+            }
+        }
+        BitmapAdjustOp::Duotone { dark, light } => {
+            for px in bd.rgba.chunks_exact_mut(4) {
+                let lum = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32) / 255.0;
+                let t = lum.clamp(0.0, 1.0);
+                px[0] = clamp_u8(dark.r as f32 + (light.r as f32 - dark.r as f32) * t);
+                px[1] = clamp_u8(dark.g as f32 + (light.g as f32 - dark.g as f32) * t);
+                px[2] = clamp_u8(dark.b as f32 + (light.b as f32 - dark.b as f32) * t);
+            }
+        }
+        BitmapAdjustOp::Vignette { strength } => {
+            let w = bd.width_px.max(1) as f32;
+            let h = bd.height_px.max(1) as f32;
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let max_r = cx.hypot(cy).max(1.0);
+            let s = strength.clamp(0.0, 1.0);
+            for y in 0..bd.height_px {
+                for x in 0..bd.width_px {
+                    let dx = (x as f32 + 0.5) - cx;
+                    let dy = (y as f32 + 0.5) - cy;
+                    let d = (dx.hypot(dy) / max_r).clamp(0.0, 1.0);
+                    let falloff = 1.0 - s * d * d;
+                    let i = ((y * bd.width_px + x) * 4) as usize;
+                    if i + 2 < bd.rgba.len() {
+                        bd.rgba[i] = clamp_u8(bd.rgba[i] as f32 * falloff);
+                        bd.rgba[i + 1] = clamp_u8(bd.rgba[i + 1] as f32 * falloff);
+                        bd.rgba[i + 2] = clamp_u8(bd.rgba[i + 2] as f32 * falloff);
                     }
                 }
             }
@@ -1332,4 +1382,143 @@ pub fn import_dxf(dxf_text: &str, page_height_mm: f64) -> Result<Vec<VectorObjec
         objects.push(obj);
     }
     Ok(objects)
+}
+
+/// Exports the active page of `doc` as an Encapsulated PostScript (`.eps`) string
+/// compatible with print shops, screen-printing rippers, and legacy vector workflows.
+pub fn export_eps(doc: &Document, fonts: &FontEngine) -> String {
+    let page = doc.active_page();
+    let w_pt = (page.width_mm * MM_TO_PT as f64).round() as i32;
+    let h_pt = (page.height_mm * MM_TO_PT as f64).round() as i32;
+    let page_h = page.height_mm;
+    let mut out = String::new();
+    let _ = writeln!(out, "%!PS-Adobe-3.0 EPSF-3.0");
+    let _ = writeln!(out, "%%Title: {}", doc.name);
+    let _ = writeln!(out, "%%Creator: Vector Dekorin");
+    let _ = writeln!(out, "%%BoundingBox: 0 0 {} {}", w_pt, h_pt);
+    let _ = writeln!(out, "%%HiResBoundingBox: 0 0 {:.2} {:.2}", page.width_mm * MM_TO_PT as f64, page.height_mm * MM_TO_PT as f64);
+    let _ = writeln!(out, "%%LanguageLevel: 3");
+    let _ = writeln!(out, "%%EndComments");
+
+    if let Some(bg) = page.background {
+        let _ = writeln!(
+            out,
+            "{:.4} {:.4} {:.4} setrgbcolor\n0 0 {:.2} {:.2} rectfill",
+            bg.r as f32 / 255.0,
+            bg.g as f32 / 255.0,
+            bg.b as f32 / 255.0,
+            page.width_mm * MM_TO_PT as f64,
+            page.height_mm * MM_TO_PT as f64
+        );
+    }
+
+    fn emit_eps_obj(
+        obj: &VectorObject,
+        parent_aff: Affine,
+        page_h: f64,
+        fonts: &FontEngine,
+        out: &mut String,
+    ) {
+        if !obj.visible {
+            return;
+        }
+        let aff = parent_aff * obj.affine();
+        if let ShapeKind::Group(ref children) = obj.shape {
+            for c in children {
+                emit_eps_obj(c, aff, page_h, fonts, out);
+            }
+            return;
+        }
+        if matches!(obj.shape, ShapeKind::Bitmap(_)) {
+            return;
+        }
+        let mut path = match &obj.shape {
+            ShapeKind::Text(td) => fonts.text_to_local_path(td),
+            _ => obj.shape.to_local_path(),
+        };
+        path.apply_affine(aff);
+
+        let to_ps = |p: Point| -> (f64, f64) {
+            (p.x * MM_TO_PT as f64, (page_h - p.y) * MM_TO_PT as f64)
+        };
+        let emit_path = |out: &mut String, p: &BezPath| {
+            let _ = writeln!(out, "newpath");
+            for el in p.elements() {
+                match *el {
+                    PathEl::MoveTo(pt) => {
+                        let (x, y) = to_ps(pt);
+                        let _ = writeln!(out, "{:.3} {:.3} moveto", x, y);
+                    }
+                    PathEl::LineTo(pt) => {
+                        let (x, y) = to_ps(pt);
+                        let _ = writeln!(out, "{:.3} {:.3} lineto", x, y);
+                    }
+                    PathEl::QuadTo(c, pt) => {
+                        let (cx, cy) = to_ps(c);
+                        let (px, py) = to_ps(pt);
+                        let _ = writeln!(out, "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} curveto", cx, cy, cx, cy, px, py);
+                    }
+                    PathEl::CurveTo(c1, c2, pt) => {
+                        let (x1, y1) = to_ps(c1);
+                        let (x2, y2) = to_ps(c2);
+                        let (px, py) = to_ps(pt);
+                        let _ = writeln!(out, "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} curveto", x1, y1, x2, y2, px, py);
+                    }
+                    PathEl::ClosePath => {
+                        let _ = writeln!(out, "closepath");
+                    }
+                }
+            }
+        };
+
+        let fill_color = obj.style.fill.as_ref().map(|f| match f {
+            FillStyle::Solid(c) => *c,
+            FillStyle::Fountain(ff) => ff.start_color,
+            FillStyle::Pattern(pat) => pat.background,
+            FillStyle::Mesh(m) => m.sample(0.5, 0.5),
+        });
+        let stroke_opt = obj.style.stroke.as_ref().filter(|s| s.width_mm > 0.0);
+
+        if let Some(fc) = fill_color {
+            let (c, m, y, k) = fc.to_cmyk();
+            let _ = writeln!(out, "{:.4} {:.4} {:.4} {:.4} setcmykcolor", c, m, y, k);
+            emit_path(out, &path);
+            let _ = writeln!(out, "eofill");
+        }
+        if let Some(st) = stroke_opt {
+            let (c, m, y, k) = st.color.to_cmyk();
+            let _ = writeln!(out, "{:.4} {:.4} {:.4} {:.4} setcmykcolor", c, m, y, k);
+            let _ = writeln!(out, "{:.3} setlinewidth", st.width_mm * MM_TO_PT as f64);
+            let cap_id = match st.cap {
+                LineCap::Butt => 0,
+                LineCap::Round => 1,
+                LineCap::Square => 2,
+            };
+            let join_id = match st.join {
+                LineJoin::Miter => 0,
+                LineJoin::Round => 1,
+                LineJoin::Bevel => 2,
+            };
+            let _ = writeln!(out, "{} setlinecap {} setlinejoin", cap_id, join_id);
+            if !st.dash_pattern.is_empty() {
+                let d: Vec<String> = st
+                    .dash_pattern
+                    .iter()
+                    .map(|v| format!("{:.2}", v * MM_TO_PT as f64))
+                    .collect();
+                let _ = writeln!(out, "[{}] 0 setdash", d.join(" "));
+            } else {
+                let _ = writeln!(out, "[] 0 setdash");
+            }
+            emit_path(out, &path);
+            let _ = writeln!(out, "stroke");
+        }
+    }
+
+    for obj in doc.all_objects_iter() {
+        emit_eps_obj(obj, Affine::IDENTITY, page_h, fonts, &mut out);
+    }
+
+    out.push_str("%%EOF\n");
+    out
 }

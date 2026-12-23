@@ -256,6 +256,7 @@ pub struct CanvasState {
     pub selected_envelope_node: Option<usize>,
     pub selected_guideline_id: Option<Uuid>,
     pub selected_gradient_stop: Option<usize>,
+    pub selected_mesh_corner: Option<u8>,
     pub editing_text_id: Option<Uuid>,
     pub focus_text_editor: bool,
     pub polygon_sides: u32,
@@ -306,6 +307,7 @@ impl Default for CanvasState {
             selected_envelope_node: None,
             selected_guideline_id: None,
             selected_gradient_stop: None,
+            selected_mesh_corner: Some(0),
             editing_text_id: None,
             focus_text_editor: false,
             polygon_sides: 5,
@@ -2241,9 +2243,26 @@ impl CanvasState {
     ) {
         let ptr = Pos2::new(local_px.x, local_px.y);
 
-        // 1. Check existing gradient handles & line on currently selected object
+        // 1. Check existing gradient / mesh corner handles on currently selected object
         if let Some(&sel_id) = selected_ids.first() {
             if let Some(obj) = doc.find_object(sel_id).cloned() {
+                if let Some(FillStyle::Mesh(_)) = obj.style.fill {
+                    let aff = obj.affine();
+                    let b = obj.shape.local_bounds();
+                    let corners = [
+                        (0u8, Point::new(b.x0, b.y0)),
+                        (1u8, Point::new(b.x1, b.y0)),
+                        (2u8, Point::new(b.x0, b.y1)),
+                        (3u8, Point::new(b.x1, b.y1)),
+                    ];
+                    for (idx, lp) in corners {
+                        let (sx, sy) = self.viewport.world_to_screen(aff * lp);
+                        if ptr.distance(Pos2::new(sx, sy)) <= 12.0 {
+                            self.selected_mesh_corner = Some(idx);
+                            return;
+                        }
+                    }
+                }
                 if let Some(FillStyle::Fountain(ref ff)) = obj.style.fill {
                     let aff = obj.affine();
                     let bounds = obj.shape.local_bounds();
@@ -3359,10 +3378,48 @@ impl CanvasState {
             }
         }
 
-        // Persistent Interactive Fill (G) gradient bar overlay
+        // Persistent Interactive Fill (G) gradient / 4-corner Mesh bar overlay
         if active_tool == ToolKind::InteractiveFill {
             if let Some(&id) = selected_ids.first() {
                 if let Some(obj) = doc.find_object(id) {
+                    if let Some(FillStyle::Mesh(ref mesh)) = obj.style.fill {
+                        let aff = obj.affine();
+                        let b = obj.shape.local_bounds();
+                        let corners = [
+                            (0u8, "TL", Point::new(b.x0, b.y0), mesh.top_left),
+                            (1u8, "TR", Point::new(b.x1, b.y0), mesh.top_right),
+                            (2u8, "BL", Point::new(b.x0, b.y1), mesh.bottom_left),
+                            (3u8, "BR", Point::new(b.x1, b.y1), mesh.bottom_right),
+                        ];
+                        let p_tl = to_pos(aff * corners[0].2);
+                        let p_tr = to_pos(aff * corners[1].2);
+                        let p_bl = to_pos(aff * corners[2].2);
+                        let p_br = to_pos(aff * corners[3].2);
+                        let grid_stroke = Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 190));
+                        painter.add(egui::Shape::closed_line(vec![p_tl, p_tr, p_br, p_bl], grid_stroke));
+                        // Inner cross-hair lines for CorelDRAW Mesh Fill feel
+                        painter.line_segment([p_tl.lerp(p_tr, 0.5), p_bl.lerp(p_br, 0.5)], grid_stroke);
+                        painter.line_segment([p_tl.lerp(p_bl, 0.5), p_tr.lerp(p_br, 0.5)], grid_stroke);
+                        for (idx, _lbl, lp, c) in corners {
+                            let sp = to_pos(aff * lp);
+                            let is_sel = self.selected_mesh_corner == Some(idx);
+                            let r = if is_sel { 8.5 } else { 6.5 };
+                            painter.circle_filled(sp, r, Color32::from_rgb(c.r, c.g, c.b));
+                            painter.circle_stroke(
+                                sp,
+                                r,
+                                Stroke::new(
+                                    if is_sel { 2.2_f32 } else { 1.4_f32 },
+                                    if is_sel {
+                                        Color32::from_rgb(76, 175, 80)
+                                    } else {
+                                        Color32::WHITE
+                                    },
+                                ),
+                            );
+                        }
+                        return;
+                    }
                     if let Some(FillStyle::Fountain(ref ff)) = obj.style.fill {
                         let aff = obj.affine();
                         let bounds = obj.shape.local_bounds();

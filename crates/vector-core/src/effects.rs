@@ -1648,3 +1648,211 @@ pub fn toggle_path_closed(obj: &mut VectorObject) -> bool {
     }
     true
 }
+
+/// Converts an object's outline/stroke into a closed filled curve object (`Ctrl+Shift+Q`).
+/// Generates an offset ribbon around each flattened subpath matching the stroke width and color.
+pub fn convert_outline_to_object(obj: &VectorObject, fonts: &FontEngine) -> Option<VectorObject> {
+    let st = obj.style.stroke.as_ref()?;
+    if st.width_mm <= 0.01 {
+        return None;
+    }
+    let half_w = st.width_mm * 0.5;
+    let aff = obj.affine();
+    let mut world_bez = match &obj.shape {
+        ShapeKind::Text(td) => fonts.text_to_local_path(td),
+        ShapeKind::Bitmap(_) | ShapeKind::Group(_) => return None,
+        _ => obj.shape.to_local_path(),
+    };
+    world_bez.apply_affine(aff);
+
+    let mut subpaths: Vec<(Vec<Point>, bool)> = Vec::new();
+    let mut cur: Vec<Point> = Vec::new();
+    kurbo::flatten(world_bez.elements().iter().copied(), 0.25, |el| match el {
+        PathEl::MoveTo(p) => {
+            if cur.len() >= 2 {
+                subpaths.push((std::mem::take(&mut cur), false));
+            } else {
+                cur.clear();
+            }
+            cur.push(p);
+        }
+        PathEl::LineTo(p) => cur.push(p),
+        PathEl::ClosePath => {
+            if cur.len() >= 2 {
+                subpaths.push((std::mem::take(&mut cur), true));
+            } else {
+                cur.clear();
+            }
+        }
+        _ => {}
+    });
+    if cur.len() >= 2 {
+        subpaths.push((cur, false));
+    }
+    if subpaths.is_empty() {
+        return None;
+    }
+
+    let mut out_bez = BezPath::new();
+    for (pts, closed) in subpaths {
+        let n = pts.len();
+        if n < 2 {
+            continue;
+        }
+        let mut left: Vec<Point> = Vec::with_capacity(n);
+        let mut right: Vec<Point> = Vec::with_capacity(n);
+        for i in 0..n {
+            let p_prev = if i > 0 {
+                pts[i - 1]
+            } else if closed {
+                pts[n - 1]
+            } else {
+                pts[i]
+            };
+            let p_next = if i + 1 < n {
+                pts[i + 1]
+            } else if closed {
+                pts[0]
+            } else {
+                pts[i]
+            };
+            let tx = p_next.x - p_prev.x;
+            let ty = p_next.y - p_prev.y;
+            let tlen = tx.hypot(ty).max(1e-6);
+            let nx = -ty / tlen;
+            let ny = tx / tlen;
+            left.push(Point::new(pts[i].x + nx * half_w, pts[i].y + ny * half_w));
+            right.push(Point::new(pts[i].x - nx * half_w, pts[i].y - ny * half_w));
+        }
+        if closed {
+            out_bez.move_to(left[0]);
+            for p in &left[1..] {
+                out_bez.line_to(*p);
+            }
+            out_bez.close_path();
+            out_bez.move_to(right[n - 1]);
+            for p in right[..n - 1].iter().rev() {
+                out_bez.line_to(*p);
+            }
+            out_bez.close_path();
+        } else {
+            out_bez.move_to(left[0]);
+            for p in &left[1..] {
+                out_bez.line_to(*p);
+            }
+            for p in right.iter().rev() {
+                out_bez.line_to(*p);
+            }
+            out_bez.close_path();
+        }
+    }
+
+    let bounds = out_bez.bounding_box();
+    let cx = (bounds.x0 + bounds.x1) * 0.5;
+    let cy = (bounds.y0 + bounds.y1) * 0.5;
+    out_bez.apply_affine(Affine::translate((-cx, -cy)));
+    let vp = VectorPath::from_kurbo(&out_bez);
+    let mut out_obj = VectorObject::new(format!("{} (Outline)", obj.name), ShapeKind::Path(vp), cx, cy);
+    out_obj.style.fill = Some(FillStyle::Solid(st.color));
+    out_obj.style.stroke = None;
+    out_obj.style.opacity = obj.style.opacity;
+    Some(out_obj)
+}
+
+/// Joins 2 or more open curve objects whose endpoints are within `tolerance_mm`
+/// into a single continuous path (great after importing DXF cut lines).
+pub fn join_open_curves(objs: &[VectorObject], tolerance_mm: f64) -> Option<VectorObject> {
+    let tol = tolerance_mm.max(0.1);
+    let mut chains: Vec<Vec<Point>> = Vec::new();
+    for obj in objs {
+        if let ShapeKind::Path(ref vp) = obj.shape {
+            let aff = obj.affine();
+            for sp in &vp.subpaths {
+                if sp.closed || sp.nodes.len() < 2 {
+                    continue;
+                }
+                let pts: Vec<Point> = sp
+                    .nodes
+                    .iter()
+                    .map(|n| aff * Point::new(n.pos[0], n.pos[1]))
+                    .collect();
+                chains.push(pts);
+            }
+        }
+    }
+    if chains.len() < 2 {
+        return None;
+    }
+
+    let mut cur = chains.remove(0);
+    let mut merged_any = false;
+    loop {
+        let mut found: Option<(usize, bool, bool)> = None;
+        let head = *cur.first()?;
+        let tail = *cur.last()?;
+        for (idx, ch) in chains.iter().enumerate() {
+            let ch_head = *ch.first().unwrap();
+            let ch_tail = *ch.last().unwrap();
+            if tail.distance(ch_head) <= tol {
+                found = Some((idx, true, false));
+                break;
+            }
+            if tail.distance(ch_tail) <= tol {
+                found = Some((idx, true, true));
+                break;
+            }
+            if head.distance(ch_tail) <= tol {
+                found = Some((idx, false, false));
+                break;
+            }
+            if head.distance(ch_head) <= tol {
+                found = Some((idx, false, true));
+                break;
+            }
+        }
+        let Some((idx, append, rev)) = found else {
+            break;
+        };
+        let mut other = chains.remove(idx);
+        if rev {
+            other.reverse();
+        }
+        if append {
+            cur.extend(other.into_iter().skip(1));
+        } else {
+            other.extend(cur.into_iter().skip(1));
+            cur = other;
+        }
+        merged_any = true;
+    }
+
+    if !merged_any {
+        return None;
+    }
+    let closed = cur.len() >= 3 && cur.first().unwrap().distance(*cur.last().unwrap()) <= tol;
+    if closed {
+        cur.pop();
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for p in &cur {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let cx = (min_x + max_x) * 0.5;
+    let cy = (min_y + max_y) * 0.5;
+    let nodes: Vec<Node> = cur.into_iter().map(|p| Node::corner(p.x - cx, p.y - cy)).collect();
+    let vp = VectorPath {
+        subpaths: vec![SubPath { nodes, closed }],
+    };
+    let mut out_obj = VectorObject::new("Joined Curve", ShapeKind::Path(vp), cx, cy);
+    out_obj.style = objs[0].style.clone();
+    if closed && out_obj.style.fill.is_none() {
+        out_obj.style.fill = None;
+    }
+    Some(out_obj)
+}

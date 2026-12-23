@@ -41,6 +41,29 @@ enum ExportFormat {
     Svg,
     Pdf,
     Dxf,
+    Eps,
+}
+
+struct ImpositionDialog {
+    open: bool,
+    sheet_w_mm: f64,
+    sheet_h_mm: f64,
+    gutter_mm: f64,
+    margin_mm: f64,
+    add_cut_marks: bool,
+}
+
+impl Default for ImpositionDialog {
+    fn default() -> Self {
+        Self {
+            open: false,
+            sheet_w_mm: 329.0,
+            sheet_h_mm: 483.0,
+            gutter_mm: 3.0,
+            margin_mm: 5.0,
+            add_cut_marks: true,
+        }
+    }
 }
 
 struct ExportDialog {
@@ -342,6 +365,7 @@ pub struct VectorDekorinApp {
     workspace_theme: WorkspaceTheme,
     glyphs_dialog_open: bool,
     rename_page_dialog: Option<(usize, String)>,
+    imposition: ImpositionDialog,
 }
 
 fn app_data_dir() -> PathBuf {
@@ -470,6 +494,7 @@ impl Default for VectorDekorinApp {
                 .unwrap_or(WorkspaceTheme::ModernDark),
             glyphs_dialog_open: false,
             rename_page_dialog: None,
+            imposition: ImpositionDialog::default(),
         }
     }
 }
@@ -543,6 +568,8 @@ impl VectorDekorinApp {
             } else if i.key_pressed(Key::ArrowDown) {
                 let step = if shift { self.super_nudge_mm } else { self.nudge_mm };
                 self.nudge_selected(0.0, step);
+            } else if cmd && shift && i.key_pressed(Key::Q) {
+                self.convert_selected_outline_to_object();
             } else if cmd && i.key_pressed(Key::Q) {
                 self.convert_selected_to_curves();
             } else if cmd && i.key_pressed(Key::G) {
@@ -1163,6 +1190,7 @@ impl VectorDekorinApp {
                     ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Svg, "SVG");
                     ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Pdf, "PDF");
                     ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Dxf, "DXF");
+                    ui.selectable_value(&mut self.export_dialog.format, ExportFormat::Eps, "EPS");
                 });
                 ui.separator();
 
@@ -1211,6 +1239,9 @@ impl VectorDekorinApp {
                     }
                     ExportFormat::Dxf => {
                         ui.label("Exports AutoCAD DXF polylines (mm) for laser cutting, CNC & cutting plotters.");
+                    }
+                    ExportFormat::Eps => {
+                        ui.label("Exports CMYK Encapsulated PostScript (.eps) for screen printing & legacy RIPs.");
                     }
                 }
 
@@ -1270,6 +1301,7 @@ impl VectorDekorinApp {
             ExportFormat::Svg => ("svg", "Scalable Vector Graphics"),
             ExportFormat::Pdf => ("pdf", "PDF Document"),
             ExportFormat::Dxf => ("dxf", "AutoCAD DXF (Laser / CNC)"),
+            ExportFormat::Eps => ("eps", "Encapsulated PostScript (Print)"),
         };
 
         let Some(path) = rfd::FileDialog::new()
@@ -1306,6 +1338,7 @@ impl VectorDekorinApp {
                 self.export_dialog.pdf_crop_marks,
             )),
             ExportFormat::Dxf => Ok(vector_core::export_dxf(target_doc, &self.font_engine).into_bytes()),
+            ExportFormat::Eps => Ok(vector_core::export_eps(target_doc, &self.font_engine).into_bytes()),
         };
 
         match result {
@@ -1328,6 +1361,7 @@ impl VectorDekorinApp {
             ExportFormat::Jpg => "jpg",
             ExportFormat::Svg => "svg",
             ExportFormat::Dxf => "dxf",
+            ExportFormat::Eps => "eps",
             ExportFormat::Pdf => "pdf",
         };
         let mut exported = 0usize;
@@ -1350,6 +1384,7 @@ impl VectorDekorinApp {
                 ExportFormat::Jpg => export_jpg_bytes(&single, &self.font_engine, self.export_dialog.dpi),
                 ExportFormat::Svg => Ok(export_svg(&single, &self.font_engine).into_bytes()),
                 ExportFormat::Dxf => Ok(vector_core::export_dxf(&single, &self.font_engine).into_bytes()),
+                ExportFormat::Eps => Ok(vector_core::export_eps(&single, &self.font_engine).into_bytes()),
                 ExportFormat::Pdf => Ok(export_pdf_with_options(
                     &single,
                     &self.font_engine,
@@ -2286,6 +2321,14 @@ impl VectorDekorinApp {
                         self.print_merge.open = true;
                         ui.close_menu();
                     }
+                    if ui.button("Imposition / Auto N-Up Sheet...").clicked() {
+                        self.imposition.open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Collect for Output (Print Package)...").clicked() {
+                        self.collect_for_output();
+                        ui.close_menu();
+                    }
                     ui.separator();
                     if ui.button("Document Info & Preflight...").clicked() {
                         self.preflight_dialog_open = true;
@@ -2564,6 +2607,20 @@ impl VectorDekorinApp {
                         .clicked()
                     {
                         self.convert_selected_to_curves();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(has_sel, egui::Button::new("Convert Outline to Object (Ctrl+Shift+Q)"))
+                        .clicked()
+                    {
+                        self.convert_selected_outline_to_object();
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(multi, egui::Button::new("Join Open Curves (DXF)"))
+                        .clicked()
+                    {
+                        self.join_selected_open_curves();
                         ui.close_menu();
                     }
                     ui.separator();
@@ -3766,6 +3823,32 @@ impl VectorDekorinApp {
             if self.active_tool == ToolKind::InteractiveFill && self.selected_ids.len() == 1 {
                 let id = self.selected_ids[0];
                 if let Some(obj) = self.doc.find_object(id).cloned() {
+                    if let Some(FillStyle::Mesh(mut mesh)) = obj.style.fill.clone() {
+                        let corner = self.canvas.selected_mesh_corner.unwrap_or(0).min(3);
+                        let (label, mut col) = match corner {
+                            0 => ("Top-Left", [mesh.top_left.r, mesh.top_left.g, mesh.top_left.b]),
+                            1 => ("Top-Right", [mesh.top_right.r, mesh.top_right.g, mesh.top_right.b]),
+                            2 => ("Bottom-Left", [mesh.bottom_left.r, mesh.bottom_left.g, mesh.bottom_left.b]),
+                            _ => ("Bottom-Right", [mesh.bottom_right.r, mesh.bottom_right.g, mesh.bottom_right.b]),
+                        };
+                        ui.label(egui::RichText::new(format!("Mesh Corner ({}):", label)).strong());
+                        if ui.color_edit_button_srgb(&mut col).changed() {
+                            let c = Color::rgb(col[0], col[1], col[2]);
+                            match corner {
+                                0 => mesh.top_left = c,
+                                1 => mesh.top_right = c,
+                                2 => mesh.bottom_left = c,
+                                _ => mesh.bottom_right = c,
+                            }
+                            let prev = self.doc.clone();
+                            if let Some(t) = self.doc.find_object_mut(id) {
+                                t.style.fill = Some(FillStyle::Mesh(mesh));
+                            }
+                            self.history.push_snapshot("Edit Mesh Corner Color", prev);
+                        }
+                        ui.label(egui::RichText::new("(Click any of the 4 corner circles on canvas)").small().weak());
+                        return;
+                    }
                     if let Some(FillStyle::Fountain(mut ff)) = obj.style.fill {
                         ff.ensure_stops();
                         ui.label("Fountain Fill:");
@@ -6494,6 +6577,210 @@ fn save_custom_palette(list: &[(String, Color)]) {
     }
 }
 
+impl VectorDekorinApp {
+    fn convert_selected_outline_to_object(&mut self) {
+        if self.selected_ids.is_empty() {
+            return;
+        }
+        let prev = self.doc.clone();
+        let mut new_ids: Vec<Uuid> = Vec::new();
+        for &id in &self.selected_ids {
+            if let Some(obj) = self.doc.find_object(id).cloned() {
+                if let Some(converted) =
+                    vector_core::convert_outline_to_object(&obj, &self.font_engine)
+                {
+                    let nid = converted.id;
+                    self.doc.active_layer_mut().objects.push(converted);
+                    new_ids.push(nid);
+                }
+            }
+        }
+        if !new_ids.is_empty() {
+            self.history.push_snapshot("Convert Outline to Object", prev);
+            self.selected_ids = new_ids;
+            self.status_message = "Converted outline(s) to filled curve object(s)".to_string();
+        } else {
+            self.status_message = "Selected object has no outline to convert".to_string();
+        }
+    }
+
+    fn join_selected_open_curves(&mut self) {
+        let objs: Vec<vector_core::VectorObject> = self
+            .selected_ids
+            .iter()
+            .filter_map(|&id| self.doc.find_object(id).cloned())
+            .collect();
+        if let Some(joined) = vector_core::join_open_curves(&objs, 2.0) {
+            let jid = joined.id;
+            let prev = self.doc.clone();
+            for layer in &mut self.doc.active_page_mut().layers {
+                layer.objects.retain(|o| !self.selected_ids.contains(&o.id));
+            }
+            self.doc.active_layer_mut().objects.push(joined);
+            self.history.push_snapshot("Join Open Curves", prev);
+            self.selected_ids = vec![jid];
+            self.status_message = "Joined open curve segments into one path".to_string();
+        } else {
+            self.status_message = "No matching open curve endpoints within 2 mm".to_string();
+        }
+    }
+
+    fn collect_for_output(&mut self) {
+        let Some(folder) = rfd::FileDialog::new().pick_folder() else {
+            return;
+        };
+        let safe_name: String = self
+            .doc
+            .name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect();
+        let pkg_dir = folder.join(format!("{}_print_package", safe_name));
+        let _ = std::fs::create_dir_all(&pkg_dir);
+
+        if let Ok(json) = self.doc.to_vdek_json() {
+            let _ = std::fs::write(pkg_dir.join(format!("{}.vdek", safe_name)), json);
+        }
+        let pdf = export_pdf_with_options(&self.doc, &self.font_engine, true, 3.0, true);
+        let _ = std::fs::write(pkg_dir.join(format!("{}_print_cmyk.pdf", safe_name)), pdf);
+
+        let eps = vector_core::export_eps(&self.doc, &self.font_engine);
+        let _ = std::fs::write(pkg_dir.join(format!("{}.eps", safe_name)), eps);
+
+        let report = vector_core::analyze_document_preflight(&self.doc);
+        let mut txt = format!(
+            "Vector Dekorin - Collect for Output Report\nDocument: {}\nPages: {}\nLayers: {}\nObjects: {} (Curves: {}, Text: {}, Bitmaps: {})\nFonts: {}\n\nWarnings:\n",
+            self.doc.name,
+            report.page_count,
+            report.layer_count,
+            report.total_objects,
+            report.curve_count,
+            report.text_count,
+            report.bitmap_count,
+            if report.fonts_used.is_empty() {
+                "None (all curves)".to_string()
+            } else {
+                report.fonts_used.join(", ")
+            }
+        );
+        if report.warnings.is_empty() {
+            txt.push_str("  - OK: No preflight warnings.\n");
+        } else {
+            for w in &report.warnings {
+                txt.push_str(&format!("  - {}\n", w));
+            }
+        }
+        let _ = std::fs::write(pkg_dir.join(format!("{}_preflight.txt", safe_name)), txt);
+
+        self.status_message = format!("Collected print package to {}", pkg_dir.display());
+    }
+
+    fn draw_imposition_dialog(&mut self, ctx: &egui::Context) {
+        if !self.imposition.open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.imposition.open = false;
+            return;
+        }
+        let mut open = self.imposition.open;
+        let mut do_generate = false;
+        let preview_info = vector_core::build_imposition_sheet(
+            &self.doc,
+            self.imposition.sheet_w_mm,
+            self.imposition.sheet_h_mm,
+            self.imposition.gutter_mm,
+            self.imposition.margin_mm,
+            false,
+            &self.selected_ids,
+            &self.font_engine,
+        )
+        .map(|(_, c, r, t)| (c, r, t));
+
+        egui::Window::new("Imposition / Auto N-Up Print Sheet")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(390.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Sheet Size Preset:").strong());
+                ui.horizontal_wrapped(|ui| {
+                    for (name, w, h) in [
+                        ("A3+ (329x483)", 329.0, 483.0),
+                        ("A3 (297x420)", 297.0, 420.0),
+                        ("A4 (210x297)", 210.0, 297.0),
+                        ("F4 (215x330)", 215.0, 330.0),
+                    ] {
+                        if ui.small_button(name).clicked() {
+                            self.imposition.sheet_w_mm = w;
+                            self.imposition.sheet_h_mm = h;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Sheet:");
+                    ui.add(egui::DragValue::new(&mut self.imposition.sheet_w_mm).range(50.0..=2000.0).prefix("W: ").suffix(" mm"));
+                    ui.add(egui::DragValue::new(&mut self.imposition.sheet_h_mm).range(50.0..=2000.0).prefix("H: ").suffix(" mm"));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Gutter:");
+                    ui.add(egui::DragValue::new(&mut self.imposition.gutter_mm).speed(0.5).range(0.0..=30.0).suffix(" mm"));
+                    ui.label("Margin:");
+                    ui.add(egui::DragValue::new(&mut self.imposition.margin_mm).speed(0.5).range(0.0..=30.0).suffix(" mm"));
+                });
+                ui.checkbox(&mut self.imposition.add_cut_marks, "Include Cut / Trim Marks Layer");
+                ui.separator();
+                if let Some((cols, rows, total)) = preview_info {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Fits: {} x {} = {} pcs per sheet",
+                            cols, rows, total
+                        ))
+                        .strong()
+                        .color(Color32::from_rgb(102, 187, 106)),
+                    );
+                } else {
+                    ui.label(egui::RichText::new("No objects on page to impose.").weak());
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(preview_info.is_some(), egui::Button::new("Generate Sheet (New Tab)"))
+                        .clicked()
+                    {
+                        do_generate = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.imposition.open = false;
+                    }
+                });
+            });
+
+        self.imposition.open = open;
+        if do_generate {
+            if let Some((sheet, cols, rows, total)) = vector_core::build_imposition_sheet(
+                &self.doc,
+                self.imposition.sheet_w_mm,
+                self.imposition.sheet_h_mm,
+                self.imposition.gutter_mm,
+                self.imposition.margin_mm,
+                self.imposition.add_cut_marks,
+                &self.selected_ids,
+                &self.font_engine,
+            ) {
+                self.open_in_new_tab(
+                    sheet,
+                    None,
+                    format!("Generated N-Up sheet: {}x{} = {} pcs", cols, rows, total),
+                );
+            }
+            self.imposition.open = false;
+        }
+    }
+}
+
 impl eframe::App for VectorDekorinApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.initialized_theme {
@@ -6516,7 +6803,8 @@ impl eframe::App for VectorDekorinApp {
             || self.find_replace_text.open
             || self.preflight_dialog_open
             || self.glyphs_dialog_open
-            || self.rename_page_dialog.is_some();
+            || self.rename_page_dialog.is_some()
+            || self.imposition.open;
         if !modal_open {
             self.handle_shortcuts(ctx);
         }
@@ -6569,6 +6857,7 @@ impl eframe::App for VectorDekorinApp {
         self.draw_preflight_dialog(ctx);
         self.draw_glyphs_dialog(ctx);
         self.draw_rename_page_dialog(ctx);
+        self.draw_imposition_dialog(ctx);
         match self
             .welcome_screen
             .show(ctx, &self.recent_files, autosave_path().exists())

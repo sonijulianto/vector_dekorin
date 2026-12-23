@@ -1152,6 +1152,27 @@ impl<'a> DockerContext<'a> {
                             },
                         ));
                     }
+                    if ui.small_button("Posterize").clicked() {
+                        run_bmp_op = Some((
+                            "Bitmap Posterize",
+                            BitmapAdjustOp::Posterize { levels: 4 },
+                        ));
+                    }
+                    if ui.small_button("Duotone").clicked() {
+                        run_bmp_op = Some((
+                            "Bitmap Duotone",
+                            BitmapAdjustOp::Duotone {
+                                dark: Color::rgb(18, 32, 82),
+                                light: Color::rgb(255, 224, 130),
+                            },
+                        ));
+                    }
+                    if ui.small_button("Vignette").clicked() {
+                        run_bmp_op = Some((
+                            "Bitmap Vignette",
+                            BitmapAdjustOp::Vignette { strength: 0.65 },
+                        ));
+                    }
                 });
                 ui.horizontal(|ui| {
                     ui.label("Blur px:");
